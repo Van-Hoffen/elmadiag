@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.1.0"
+VERSION="2.2.0"
 
 # --- значения по умолчанию ---------------------------------------------------
 REPORT_DIR=""
@@ -67,6 +67,16 @@ ELMA_VERSION=""
 CHART_VERSION=""
 KIND_NODE=""
 PYTHON_BIN=""
+
+# слой правды: от имени кого запущены и что поэтому не видно
+PRIV_UID=""
+PRIV_ROOT=0
+PRIV_DOCKER=0
+PRIV_DMESG=0
+PRIV_JOURNAL=0
+PRIV_NOTES=""
+NODE_CONTAINER=""
+ELMA_CHART=""
 ANALYZER=""
 REPORT_MODE="bash"
 
@@ -143,6 +153,7 @@ tsv_clean() {
 redact_stream() {
   # Потоковое маскирование. Порядок важен: сначала URL с учётными данными.
   sed -E \
+    -e '/^Defaulted container .* out of: .*$/d' \
     -e 's#(://)[^:/@[:space:]]+:[^@/[:space:]]+@#\1***:***@#g' \
     -e 's#((PASS|PASSWORD|PASSWD|PWD|SECRET|TOKEN|APIKEY|API_KEY|ACCESS_KEY|SECRET_KEY|PRIVATE_KEY)[A-Z_]*[[:space:]]*[=:][[:space:]]*)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^[:space:],;]+)#\1***#Ig' \
     -e 's#((Authorization|Authorization:)[[:space:]]*Bearer[[:space:]]+)[^[:space:]]+#\1***#Ig' \
@@ -161,6 +172,34 @@ finding() { # level section check message [evidence] [hint]
 
 metric() { # key value [source]
   printf '%s\t%s\t%s\n' "$1" "$(tsv_clean "${2:-}")" "$(tsv_clean "${3:-}")" >>"$METRICS"
+}
+
+cap_rc() { # вернуть код возврата последнего cap с этим id
+  awk -F'\t' -v i="$1" '$1==i{r=$2} END{if(r=="")print "-1"; else print r}' "$CMDLOG" 2>/dev/null
+}
+
+# Худший уровень среди проверок секции (опционально — с префиксом check_id).
+# FAIL > WARN > SKIP > OK; пусто = таких проверок не было.
+worst_level() { # section [check_prefix]
+  awk -F'\t' -v s="$1" -v p="${2:-}" '
+    function rank(l){ return l=="FAIL"?4:(l=="WARN"?3:(l=="SKIP"?2:(l=="OK"?1:0))) }
+    $2==s && (p=="" || index($3,p)==1) { r=rank($1); if (r>best) best=r; n++ }
+    END { if (n==0) print ""; else print (best==4?"FAIL":best==3?"WARN":best==2?"SKIP":"OK") }' \
+    "$FINDINGS" 2>/dev/null
+}
+
+# Агрегат по группе проверок: не может быть зеленее худшей из них.
+svc_verdict() { # section check_id prefix ok_message [hint]
+  local section="$1" check="$2" prefix="$3" okmsg="$4" hint="${5:-}"
+  local w grp; w=$(worst_level "$section" "$prefix")
+  if [ -z "$prefix" ]; then grp="раздел $section"; else grp="проверки ${prefix}*"; fi
+  case "${w:-}" in
+    FAIL) finding FAIL "$section" "$check" "Есть отказ: см. $grp" "агрегат: есть FAIL" "$hint" ;;
+    WARN) finding WARN "$section" "$check" "Есть отклонения: см. $grp" "агрегат: есть WARN" "$hint" ;;
+    SKIP) finding SKIP "$section" "$check" "Собрано неполно: часть проверок не выполнена ($grp)" "агрегат: есть SKIP" "$hint" ;;
+    OK)   finding OK   "$section" "$check" "$okmsg" "" "" ;;
+    *)    finding OK   "$section" "$check" "$okmsg" "" "" ;;
+  esac
 }
 
 entity() { # kind ns name status restarts age [extra]
@@ -216,6 +255,18 @@ kcaps() { # id timeout "kubectl args"
   caps "$1" "${2:-$CMD_TIMEOUT}" "$KUBECTL ${3:-}"
 }
 
+# HTTP-запрос внутрь пода deploy через port-forward.
+# kubectl run не используем: он создаёт объект в кластере, а диагностика read-only.
+http_via_portforward() { # id path
+  local id="$1" path="${2:-/}" port=18765
+  local inner="kubectl -n $APP_NS port-forward deploy/deploy $port:3000 >/dev/null 2>&1 & pf=\$!; sleep 3; curl -s --max-time 6 'http://127.0.0.1:$port$path'; kill \$pf 2>/dev/null"
+  if [ -n "$ELMA_CONTAINER" ]; then
+    caps "$id" 30 "docker exec $ELMA_CONTAINER sh -c '$inner' 2>&1"
+  else
+    caps "$id" 30 "sh -c '$inner' 2>&1"
+  fi
+}
+
 # =============================================================================
 # Аргументы
 # =============================================================================
@@ -264,6 +315,23 @@ case "$CMD_TIMEOUT" in ''|*[!0-9]*) die "--cmd-timeout должен быть ч�
 # =============================================================================
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo ".")
+
+detect_privileges() {
+  PRIV_UID=$(id -u 2>/dev/null)
+  [ "${PRIV_UID:-1}" = "0" ] && PRIV_ROOT=1
+  command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && PRIV_DOCKER=1
+  # dmesg читается только с CAP_SYSLOG или при kernel.dmesg_restrict=0
+  dmesg -T >/dev/null 2>&1 && PRIV_DMESG=1
+  # journal требует членства в systemd-journal или root
+  journalctl -n 1 --no-pager >/dev/null 2>&1 && PRIV_JOURNAL=1
+
+  local n=""
+  [ "$PRIV_ROOT" -eq 0 ] && n="${n}root=нет; "
+  [ "$PRIV_DOCKER" -eq 0 ] && n="${n}docker=нет; "
+  [ "$PRIV_DMESG" -eq 0 ] && n="${n}dmesg=нет; "
+  [ "$PRIV_JOURNAL" -eq 0 ] && n="${n}journal=нет; "
+  PRIV_NOTES="uid=${PRIV_UID:-?}, docker=$([ "$PRIV_DOCKER" -eq 1 ] && echo да || echo нет), dmesg=$([ "$PRIV_DMESG" -eq 1 ] && echo да || echo нет), journal=$([ "$PRIV_JOURNAL" -eq 1 ] && echo да || echo нет)"
+}
 
 detect_environment() {
   local inside=0
@@ -404,6 +472,18 @@ s_context() {
   fi
   metric env.kube_ok "$KUBE_OK" "kubectl"
   metric env.kubectl "$KUBECTL" "detect"
+
+  metric priv.uid "${PRIV_UID:-}" "id -u"
+  metric priv.dmesg "$PRIV_DMESG" "dmesg"
+  metric priv.journal "$PRIV_JOURNAL" "journalctl"
+  if [ "$PRIV_ROOT" -eq 0 ] || [ "$PRIV_DOCKER" -eq 0 ]; then
+    finding WARN context context_privileges \
+      "Диагностика запущена без полных прав: часть проверок недоступна" \
+      "$PRIV_NOTES" \
+      "запустить от root: sudo $0 — иначе пустой раздел означает «не прочитано», а не «в норме»"
+  else
+    finding OK context context_privileges "Диагностика запущена с полными правами" "$PRIV_NOTES" ""
+  fi
 }
 
 s_host() {
@@ -489,16 +569,26 @@ s_host() {
   fi
 
   # --- OOM ---
-  caps host_dmesg_oom 25 "dmesg -T 2>/dev/null | grep -iE 'killed process|out of memory|oom-kill' | tail -40"
-  local oom_n=0
-  if [ -f "$RAW_DIR/host_dmesg_oom.txt" ]; then
-    oom_n=$(awk 'END{print NR+0}' "$RAW_DIR/host_dmesg_oom.txt" 2>/dev/null)
+  # Пустой dmesg без прав — это «не прочитано», а не «OOM не было».
+  caps host_dmesg_probe 10 "dmesg -T 2>&1 | head -3"
+  local dmesg_ok=0
+  if [ "$PRIV_DMESG" -eq 1 ] && ! grep -qiE 'operation not permitted|permission denied|read kernel buffer failed' "$RAW_DIR/host_dmesg_probe.txt" 2>/dev/null; then
+    dmesg_ok=1
   fi
-  metric host.oom_events "$oom_n" "dmesg"
-  if [ "${oom_n:-0}" -gt 0 ]; then
-    finding FAIL host oom "Ядро убивало процессы из-за нехватки памяти ($oom_n записей)" "$(head -3 "$RAW_DIR/host_dmesg_oom.txt" 2>/dev/null | tr '\n' ';')" "dmesg -T | grep -i 'killed process'"
+  if [ "$dmesg_ok" -eq 1 ]; then
+    caps host_dmesg_oom 25 "dmesg -T | grep -iE 'killed process|out of memory|oom-kill' | tail -40"
+    local oom_n dmesg_lines
+    oom_n=$(awk 'END{print NR+0}' "$RAW_DIR/host_dmesg_oom.txt" 2>/dev/null)
+    dmesg_lines=$(kout "dmesg -T 2>/dev/null" | awk 'END{print NR+0}')
+    metric host.oom_events "${oom_n:-0}" "dmesg"
+    metric host.dmesg_lines "${dmesg_lines:-0}" "dmesg"
+    if [ "${oom_n:-0}" -gt 0 ]; then
+      finding FAIL host oom "Ядро убивало процессы из-за нехватки памяти ($oom_n записей)" "$(head -3 "$RAW_DIR/host_dmesg_oom.txt" 2>/dev/null | tr '\n' ';')" "dmesg -T | grep -i 'killed process'"
+    else
+      finding OK host oom "OOM в журнале ядра не зафиксирован (прочитано строк: ${dmesg_lines:-0})" "" ""
+    fi
   else
-    finding OK host oom "Признаков OOM в dmesg не найдено" "" ""
+    finding SKIP host oom "Журнал ядра недоступен: утверждать, что OOM не было, нельзя" "$(head -1 "$RAW_DIR/host_dmesg_probe.txt" 2>/dev/null)" "запустить от root или разрешить dmesg (kernel.dmesg_restrict=0)"
   fi
 
   caps host_journal_err 25 "journalctl -k -p err --since \"$JOURNAL_SINCE\" --no-pager 2>/dev/null | tail -60"
@@ -519,6 +609,35 @@ s_host() {
     if [ "$mapcount" -lt 262144 ]; then
       finding WARN host vm_max_map_count "vm.max_map_count=$mapcount, для MongoDB рекомендуется ≥262144" "sysctl vm.max_map_count" "sysctl -w vm.max_map_count=262144 (изменение!)"
     fi
+  fi
+
+  # --- лимит открытых файлов: смотреть у сервиса, а не у своего шелла ---
+  local nl_nl="" nl_src="" nl_shell
+  nl_shell=$(ulimit -n 2>/dev/null || echo "")
+  if [ -n "$ELMA_CONTAINER" ] && [ "$PRIV_DOCKER" -eq 1 ]; then
+    nl_nl=$(kout "docker inspect --format '{{range .HostConfig.Ulimits}}{{.Name}}={{.Soft}} {{end}}' $ELMA_CONTAINER" 2>/dev/null | tr ' ' '\n' | sed -n 's/^nofile=//p' | head -1)
+    [ -n "${nl_nl:-}" ] && nl_src="container $ELMA_CONTAINER"
+  fi
+  if [ -z "${nl_nl:-}" ]; then
+    local dpid
+    dpid=$(pgrep -x dockerd 2>/dev/null | head -1 || true)
+    if [ -n "${dpid:-}" ] && [ -r "/proc/$dpid/limits" ]; then
+      nl_nl=$(awk '/Max open files/{print $4}' "/proc/$dpid/limits" 2>/dev/null)
+      [ -n "${nl_nl:-}" ] && nl_src="dockerd pid $dpid"
+    fi
+  fi
+  if [ -z "${nl_nl:-}" ] && [ -n "${nl_shell:-}" ]; then
+    nl_nl=$nl_shell; nl_src="оболочка диагностики"
+  fi
+  if [ -n "${nl_nl:-}" ] && [ "$nl_nl" != "unlimited" ]; then
+    metric host.ulimit_n "$nl_nl" "$nl_src"
+    if [ "$nl_nl" -lt 65535 ]; then
+      finding WARN host host_ulimit_n "На низком пределе открытых файлов (nofile=$nl_nl)" "$nl_src" "поднять лимит: LimitNOFILE в docker.service; при обновлении возможны «too many open files»"
+    else
+      finding OK host host_ulimit_n "Предел открытых файлов достаточный (nofile=$nl_nl)" "$nl_src" ""
+    fi
+  else
+    finding SKIP host host_ulimit_n "Предел открытых файлов определить не удалось" "${nl_src:-источник не найден}" ""
   fi
 
   caps host_network 20 'cat /etc/resolv.conf 2>/dev/null; echo; ip route 2>/dev/null; echo; ss -s 2>/dev/null; echo; ss -nlptu 2>/dev/null | head -40'
@@ -559,6 +678,75 @@ s_docker() {
   caps docker_networks 15 'docker network ls 2>&1'
   caps docker_images_dangling 20 'docker images -f dangling=true --format "{{.ID}} {{.Repository}}:{{.Tag}} {{.Size}}" 2>&1 | head -30'
   caps docker_events 20 "docker events --since 1h --until 0s --filter type=container --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' 2>&1 | tail -40"
+
+  # --- демон ---
+  local dver ddriver info_rc
+  info_rc=$(cap_rc docker_info)
+  dver=$(sed -n 's/^ *Server Version: *//p' "$RAW_DIR/docker_info.txt" 2>/dev/null | head -1)
+  ddriver=$(sed -n 's/.*Cgroup Driver: *\([A-Za-z0-9]*\).*/\1/p' "$RAW_DIR/docker_info.txt" 2>/dev/null | head -1)
+  local dcgroupv
+  dcgroupv=$(sed -n 's/.*Cgroup Version: *\([0-9]*\).*/\1/p' "$RAW_DIR/docker_info.txt" 2>/dev/null | head -1)
+  [ -n "${dver:-}" ] && metric docker.version "$dver" "docker info"
+  [ -n "${ddriver:-}" ] && metric docker.cgroup_driver "$ddriver" "docker info"
+  [ -n "${dcgroupv:-}" ] && metric docker.cgroup_version "$dcgroupv" "docker info"
+  if [ "${info_rc:-1}" = "0" ]; then
+    finding OK docker docker_daemon "Docker отвечает: ${dver:-версия неизвестна}, cgroup driver ${ddriver:-?}${dcgroupv:+ (v$dcgroupv)}" "docker info" ""
+  else
+    finding FAIL docker docker_daemon "Docker не отвечает: демон не запущен или нет прав на сокет" "$(head -2 "$RAW_DIR/docker_info.txt" 2>/dev/null | tr '\n' ' ')" "systemctl status docker; journalctl -u docker -n 100"
+  fi
+
+  # --- контейнеры хоста ---
+  local c_total=0 c_running=0 c_exited=0 c_unhealthy=0
+  c_total=$(awk 'END{print NR+0}' "$RAW_DIR/docker_ps.txt" 2>/dev/null)
+  c_running=$(grep -c '	Up ' "$RAW_DIR/docker_ps.txt" 2>/dev/null || true)
+  c_exited=$(grep -c '	Exited ' "$RAW_DIR/docker_ps.txt" 2>/dev/null || true)
+  c_unhealthy=$(grep -c '(unhealthy)' "$RAW_DIR/docker_ps.txt" 2>/dev/null || true)
+  metric docker.containers_total "${c_total:-0}" "docker ps -a"
+  metric docker.containers_running "${c_running:-0}" "docker ps -a"
+  metric docker.containers_exited "${c_exited:-0}" "docker ps -a"
+  metric docker.containers_unhealthy "${c_unhealthy:-0}" "docker ps -a"
+
+  local c_evidence="всего=${c_total:-0}, running=${c_running:-0}, exited=${c_exited:-0}, unhealthy=${c_unhealthy:-0}"
+  if [ -n "$ELMA_CONTAINER" ]; then
+    if [ "${c_unhealthy:-0}" -gt 0 ] || [ "${c_exited:-0}" -gt 0 ]; then
+      finding WARN docker docker_containers \
+        "Есть остановленные или нездоровые контейнеры (${c_exited:-0} exited, ${c_unhealthy:-0} unhealthy)" \
+        "$c_evidence" "docker ps -a --filter status=exited; docker logs --tail=100 <name>"
+    else
+      finding OK docker docker_containers "Контейнеры хоста в норме, включая $ELMA_CONTAINER ($c_evidence)" "" ""
+    fi
+  elif [ "$KUBE_OK" -eq 1 ]; then
+    finding SKIP docker docker_containers \
+      "Контейнера elma365 нет, хотя Kubernetes доступен: похоже на внешний кластер (Enterprise)" \
+      "$c_evidence" "для Standard KinD контейнер elma365 обязателен; указать --container"
+  else
+    finding FAIL docker docker_containers "Контейнер ELMA365 не найден среди контейнеров хоста" "$c_evidence" "docker ps -a; проверить установку"
+  fi
+
+  # --- место ---
+  local dsize dangling_n dangling_err=0
+  dsize=$(awk -F'\t' '$1=="host.docker_dir_size"{v=$2} END{print v}' "$METRICS" 2>/dev/null)
+  grep -qiE 'error|denied|cannot connect' "$RAW_DIR/docker_images_dangling.txt" 2>/dev/null && dangling_err=1
+  dangling_n=$(awk 'END{print NR+0}' "$RAW_DIR/docker_images_dangling.txt" 2>/dev/null)
+  [ "$dangling_err" -eq 1 ] && dangling_n=""
+  [ -n "${dangling_n:-}" ] && metric docker.dangling_images "$dangling_n" "docker images -f dangling=true"
+  local dspace_bad=0
+  case "${dsize:-}" in
+    *T) dspace_bad=1 ;;
+    *)
+      local dgb; dgb=$(printf '%s' "${dsize:-}" | sed -n 's/^\([0-9][0-9]*\)\(\.[0-9]*\)\?G$/\1/p')
+      [ -n "${dgb:-}" ] && [ "$dgb" -ge 50 ] && dspace_bad=1 ;;
+  esac
+  if [ "$dangling_err" -eq 1 ]; then
+    finding SKIP docker docker_space "Не удалось оценить образы Docker" "$(head -1 "$RAW_DIR/docker_images_dangling.txt" 2>/dev/null)" "docker images -f dangling=true"
+  elif [ "$dspace_bad" -eq 1 ] || [ "${dangling_n:-0}" -gt 0 ]; then
+    finding WARN docker docker_space \
+      "Docker занимает ${dsize:-?}, незанятых образов: ${dangling_n:-0}" \
+      "/var/lib/docker, dangling=${dangling_n:-0}" \
+      "docker image prune — только по решению владельца стенда"
+  else
+    finding OK docker docker_space "Docker занимает ${dsize:-?}, незанятых образов ${dangling_n:-0}" "" ""
+  fi
 
   # контейнер ELMA
   if [ -n "$ELMA_CONTAINER" ]; then
@@ -606,7 +794,16 @@ s_k8s_core() {
 
   caps k8s_version 20 "$KUBECTL version 2>&1 | head -20"
   caps k8s_readyz 20 "$KUBECTL get --raw='/readyz?verbose' 2>&1 | tail -30"
-  caps k8s_certs 30 "$KUBECTL get --raw='/healthz/etcd' 2>&1; echo; kubeadm certs check-expiration 2>&1 | head -20"
+  caps k8s_etcd_healthz 20 "$KUBECTL get --raw='/healthz/etcd' 2>&1"
+  local etcd_hz
+  etcd_hz=$(head -1 "$RAW_DIR/k8s_etcd_healthz.txt" 2>/dev/null | tr -d '[:space:]')
+  if [ "$etcd_hz" = "ok" ]; then
+    finding OK k8s-core etcd_healthz "etcd отвечает ok" "" ""
+  elif [ -n "${etcd_hz:-}" ]; then
+    finding FAIL k8s-core etcd_healthz "etcd нездоров" "$(head -1 "$RAW_DIR/k8s_etcd_healthz.txt" 2>/dev/null)" "kubectl -n kube-system logs etcd-<node> --tail=100"
+  else
+    finding SKIP k8s-core etcd_healthz "Не удалось опросить etcd" "" ""
+  fi
 
   kcaps k8s_nodes 30 "get nodes -o wide"
   kcaps k8s_nodes_json 30 "get nodes -o jsonpath='{range .items[*]}{.metadata.name}{\"\\t\"}{.status.conditions[?(@.type==\"Ready\")].status}{\"\\t\"}{.spec.taints[*].key}{\"\\t\"}{.status.nodeInfo.kubeletVersion}{\"\\t\"}{.status.nodeInfo.containerRuntimeVersion}{\"\\n\"}{end}'"
@@ -631,7 +828,79 @@ s_k8s_core() {
   kcaps k8s_coredns_cm 20 "get cm -n kube-system coredns -o yaml"
   kcaps k8s_coredns_logs 25 "logs -n kube-system -l k8s-app=kube-dns --tail=100 --since=1h"
 
-  caps k8s_kubelet_log 25 "journalctl -u kubelet --since \"$JOURNAL_SINCE\" --no-pager 2>/dev/null | grep -iE 'error|failed|unhealthy' | tail -40"
+  # --- PKI кластера ---
+  # На Standard KinD kubeadm и /etc/kubernetes/pki есть только в node-контейнере,
+  # на Enterprise — на самом узле. Путь выбираем по факту, не по типу установки.
+  local pki_exec=""
+  if [ -n "$ELMA_CONTAINER" ] && [ "$PRIV_DOCKER" -eq 1 ]; then
+    NODE_CONTAINER=$(kout "docker exec $ELMA_CONTAINER docker ps --format '{{.Names}}'" 2>/dev/null | grep -m1 'control-plane' || true)
+    [ -n "${NODE_CONTAINER:-}" ] && pki_exec="docker exec $ELMA_CONTAINER docker exec $NODE_CONTAINER"
+  fi
+  if [ -z "$pki_exec" ] && [ -d /etc/kubernetes/pki ]; then
+    pki_exec=""
+    NODE_CONTAINER="host"
+  fi
+
+  if [ -n "$pki_exec" ] || [ -d /etc/kubernetes/pki ]; then
+    caps k8s_pki_list 20 "$pki_exec sh -c 'ls -1 /etc/kubernetes/pki/*.crt /etc/kubernetes/pki/etcd/*.crt 2>/dev/null' 2>&1"
+    local crt id end_ts end_s days soonest=99999 soonest_name="" bad_list="" checked=0
+    now_ts=$(date +%s)
+    while IFS= read -r crt; do
+      [ -n "${crt:-}" ] || continue
+      case "$crt" in /*) ;; *) continue ;; esac
+      id="pki_$(printf '%s' "$crt" | tr '/' '_')"
+      caps "$id" 15 "$pki_exec openssl x509 -in $crt -noout -enddate 2>&1"
+      end_s=$(sed -n 's/^notAfter=//p' "$RAW_DIR/$id.txt" 2>/dev/null | head -1)
+      [ -n "${end_s:-}" ] || continue
+      end_ts=$(date -d "${end_s%% GMT*}" +%s 2>/dev/null || date -d "$end_s" +%s 2>/dev/null)
+      [ -n "${end_ts:-}" ] || continue
+      checked=$((checked + 1))
+      days=$(( (end_ts - now_ts) / 86400 ))
+      if [ "$days" -lt "$soonest" ]; then soonest=$days; soonest_name=$crt; fi
+      if [ "$days" -lt 30 ]; then bad_list="${bad_list}${crt##*/}=${days}д; "; fi
+    done <"$RAW_DIR/k8s_pki_list.txt"
+
+    if [ "$checked" -eq 0 ]; then
+      finding SKIP k8s-core k8s_pki_certs "Сертификаты PKI не прочитаны" "$(head -1 "$RAW_DIR/k8s_pki_list.txt" 2>/dev/null)" "проверить доступ к $NODE_CONTAINER"
+    else
+      metric k8s.pki_certs_checked "$checked" "openssl"
+      metric k8s.pki_min_days "$soonest" "openssl"
+      if [ "$soonest" -lt 7 ]; then
+        finding FAIL k8s-core k8s_pki_certs "Сертификат PKI истекает или истёк: ${soonest_name##*/} ($soonest дн)" "$bad_list" "kubeadm certs renew all — требует простоя; согласовать с владельцем"
+      elif [ "$soonest" -lt 30 ]; then
+        finding WARN k8s-core k8s_pki_certs "Сертификаты PKI скоро истекут: минимум $soonest дн" "$bad_list" "планировать ротацию: kubeadm certs renew all"
+      else
+        finding OK k8s-core k8s_pki_certs "Сертификаты PKI в порядке: проверено $checked, ближайший через $soonest дн (${soonest_name##*/})" "" ""
+      fi
+    fi
+  else
+    finding SKIP k8s-core k8s_pki_certs "Не найден node-контейнер кластера и /etc/kubernetes/pki" "" "указать --container; проверить тип установки"
+  fi
+
+  # --- kubelet ---
+  if [ -n "$pki_exec" ]; then
+    caps k8s_kubelet_log 30 "$pki_exec journalctl -u kubelet --since '$JOURNAL_SINCE' --no-pager 2>&1 | grep -iE 'error|failed|unhealthy' | tail -40"
+    local kl kl_n
+    kl=$(head -2 "$RAW_DIR/k8s_kubelet_log.txt" 2>/dev/null | tr '\n' ' ')
+    kl_n=$(awk 'END{print NR+0}' "$RAW_DIR/k8s_kubelet_log.txt" 2>/dev/null)
+    if printf '%s' "$kl" | grep -qiE 'no journal files|not found|failed to get journal|No such file'; then
+      finding SKIP k8s-core k8s_kubelet_log "Журнал kubelet недоступен в контейнере узла" "$kl" "kind export logs; journalctl -u kubelet на узле"
+    elif [ "${kl_n:-0}" -gt 0 ]; then
+      local kl_pods kl_top kl_known
+      kl_pods=$(sed -n 's/.*pod="\([^"]*\)".*/\1/p' "$RAW_DIR/k8s_kubelet_log.txt" 2>/dev/null | sort -u | awk 'END{print NR+0}')
+      kl_top=$(sed -n 's/.*pod="\([^"]*\)".*/\1/p' "$RAW_DIR/k8s_kubelet_log.txt" 2>/dev/null | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
+      # если kubelet ругается только на поды, которые уже разобраны выше, — это не новая причина
+      if [ "${kl_pods:-0}" -le 1 ] && [ -n "${kl_top:-}" ] && grep -qF "pod_wait_${kl_top%%/*}" "$FINDINGS" 2>/dev/null; then
+        finding INFO k8s-core k8s_kubelet_log "kubelet сообщает о том же поде, что уже разобран выше" "$kl_top" ""
+      else
+        finding WARN k8s-core k8s_kubelet_log "В журнале kubelet ошибки по $kl_pods под(ам)" "$(printf '%s' "${kl_top:-?}" | cut -c1-160); всего строк: $kl_n" "kubectl describe node; проверить eviction и CNI"
+      fi
+    else
+      finding OK k8s-core k8s_kubelet_log "В журнале kubelet ошибок нет" "journalctl -u kubelet" ""
+    fi
+  else
+    finding SKIP k8s-core k8s_kubelet_log "Журнал kubelet не собирался: узел недоступен" "" ""
+  fi
 }
 
 s_k8s_workloads() {
@@ -832,10 +1101,12 @@ s_elma() {
   fi
 
   # версия
-  local img
+  local img elma_chart
   img=$(kout "$KUBECTL -n $APP_NS get deploy -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}{\"\\n\"}{end}'" | grep -m1 elma365)
+  elma_chart=$(tr '}' '\n' <"$RAW_DIR/elma_helm_json.txt" 2>/dev/null | grep -E '"name": *"elma365"' | sed -n 's/.*"chart": *"\([^"]*\)".*/\1/p' | head -1)
   [ -n "${img:-}" ] && metric elma.image "$img" "kubectl get deploy"
-  metric elma.helm_chart "$(tr '}' '\n' <"$RAW_DIR/elma_helm_json.txt" 2>/dev/null | grep -E '"name": *"elma365"' | sed -n 's/.*"chart": *"\([^"]*\)".*/\1/p' | head -1)" "helm list"
+  ELMA_CHART="$elma_chart"
+  metric elma.helm_chart "$elma_chart" "helm list"
 
   # deploy-под: миграции
   local deploy_pod
@@ -845,13 +1116,66 @@ s_elma() {
     kcaps elma_deploy_logs 30 "-n $APP_NS logs $dp --tail=200"
     caps elma_migration_states 25 \
       "$KUBECTL -n $APP_NS exec $dp -c deploy -- sh -c 'wget -qO- http://localhost:3000/migration/states 2>/dev/null || curl -s --max-time 5 http://localhost:3000/migration/states' 2>&1"
-    if grep -qiE '"?(status|state)"?[^:]*:[^,}]*"(failed|error|in_progress)"' "$RAW_DIR/elma_migration_states.txt" 2>/dev/null; then
-      finding FAIL elma migration "Миграции не завершены или с ошибкой" "$(head -c 300 "$RAW_DIR/elma_migration_states.txt" 2>/dev/null | tr '\n' ' ')" "kubectl -n $APP_NS logs $dp --tail=300"
+    if [ ! -s "$RAW_DIR/elma_migration_states.txt" ] || grep -qiE 'executable file not found|failed to exec|connection refused' "$RAW_DIR/elma_migration_states.txt" 2>/dev/null; then
+      # образ deploy может быть distroless: тогда только port-forward снаружи пода
+      http_via_portforward elma_migration_states /migration/states
     fi
+    local mig_raw
+    mig_raw=$(tr -d '\n' <"$RAW_DIR/elma_migration_states.txt" 2>/dev/null | head -c 600)
+    if [ -z "${mig_raw:-}" ] || printf '%s' "$mig_raw" | grep -qiE 'connection refused|command terminated|exec failed|not found|no such file'; then
+      finding SKIP elma migration "Состояние миграций прочитать не удалось" "${mig_raw:-пустой ответ}" "kubectl -n $APP_NS exec $dp -c deploy -- wget -qO- http://localhost:3000/migration/states"
+    elif printf '%s' "$mig_raw" | grep -qiE '"(status|state)"?[^:]*:[^,}]*"(failed|error)"'; then
+      finding FAIL elma migration "Миграции завершились с ошибкой" "$mig_raw" "kubectl -n $APP_NS logs $dp --tail=300"
+    elif printf '%s' "$mig_raw" | grep -qiE '"(status|state)"?[^:]*:[^,}]*"(in_progress|pending|running)"'; then
+      finding WARN elma migration "Миграции ещё выполняются" "$mig_raw" "дождаться завершения; не перезапускать deploy"
+    else
+      local mig_pct
+      mig_pct=$(printf '%s' "$mig_raw" | sed -n 's/^{"percent":\([0-9]*\).*/\1/p')
+      if [ -n "${mig_pct:-}" ]; then
+        metric elma.migration_percent "$mig_pct" "/migration/states"
+        finding OK elma migration "Миграции: готово ${mig_pct}%" "" ""
+      else
+        finding OK elma migration "Миграции не в состоянии ошибки" "${mig_raw:0:200}" ""
+      fi
+    fi
+  else
+    finding SKIP elma migration "Под deploy не найден: миграции не проверить" "" "kubectl -n $APP_NS get pods | grep deploy"
   fi
 
   # job миграции БД
   kcaps elma_db_job 20 "-n $DEPS_NS get pods -l job-name -o wide"
+  local job_line job_name job_status job_age job_min
+  job_line=$(awk 'NR>1 && $0 !~ /No resources/' "$RAW_DIR/elma_db_job.txt" 2>/dev/null | head -1)
+  if [ -n "${job_line:-}" ]; then
+    job_name=$(printf '%s' "$job_line" | awk '{print $1}')
+    job_status=$(printf '%s' "$job_line" | awk '{print $3}')
+    job_age=$(printf '%s' "$job_line" | awk '{print $5}')
+    job_min=$(printf '%s' "$job_age" | sed -n 's/^\([0-9][0-9]*\)m.*/\1/p')
+    if [ "$job_status" = "Running" ] && [ -n "${job_min:-}" ] && [ "$job_min" -gt 30 ]; then
+      finding WARN elma migration_job "Job миграции БД выполняется слишком долго" "$job_name $job_status $job_age" "kubectl -n $DEPS_NS logs $job_name --tail=200"
+    else
+      finding OK elma migration_job "Job миграции БД: $job_name $job_status $job_age" "" ""
+    fi
+  else
+    finding SKIP elma migration_job "Job миграции БД не найден" "namespace $DEPS_NS" ""
+  fi
+
+  # сверка версий образа и чарта
+  local img_tag chart_ver
+  img_tag=$(kout "$KUBECTL -n $APP_NS get deploy main -o jsonpath='{.spec.template.spec.containers[0].image}'" 2>/dev/null)
+  [ -z "${img_tag:-}" ] && img_tag=$(kout "$KUBECTL -n $APP_NS get deploy -o jsonpath='{range .items[*]}{.spec.template.spec.containers[0].image}{\"\\n\"}{end}'" 2>/dev/null | grep -m1 elma365)
+  img_tag=${img_tag##*:}
+  chart_ver=$(printf '%s' "${elma_chart:-}" | sed -n 's/^elma365-\([0-9][0-9.]*\)$/\1/p')
+  if printf '%s' "$img_tag" | grep -qE '^[0-9]{4}\.[0-9]+\.[0-9]+$' && [ -n "${chart_ver:-}" ]; then
+    metric elma.image_version "$img_tag" "deploy/main"
+    if [ "$img_tag" = "$chart_ver" ]; then
+      finding OK elma elma_versions_consistent "Образ и чарт одной версии: $chart_ver" "" ""
+    else
+      finding WARN elma elma_versions_consistent "Версия образа и чарта расходятся" "chart=$chart_ver image=$img_tag" "проверить, не остался ли деплоймент от прошлой версии"
+    fi
+  else
+    finding SKIP elma elma_versions_consistent "Не удалось сравнить версии образа и чарта" "image=${img_tag:-?} chart=${chart_ver:-?}" ""
+  fi
 
   # ошибки в логах приложения
   caps elma_errors 40 \
@@ -880,6 +1204,8 @@ s_deps() {
 
     # SQL передаётся через stdin: не нужно экранировать кавычки и не светится пароль
     pg_sql dep_pg_version "select version();"
+    pg_sql dep_pg_server_version "show server_version_num;"
+    pg_sql dep_pg_extensions "select extname||'='||extversion from pg_extension order by 1;"
     pg_sql dep_pg_settings "select name||'='||setting from pg_settings where name in ('max_connections','superuser_reserved_connections','shared_buffers','work_mem','maintenance_work_mem','effective_cache_size','max_wal_size','checkpoint_completion_target','autovacuum','log_min_duration_statement','fsync','synchronous_commit');"
     pg_sql dep_pg_activity "select count(*) filter (where state='active')||' active|'||count(*) filter (where state='idle in transaction')||' idle_in_txn|'||count(*)||' total' from pg_stat_activity;"
     pg_sql dep_pg_longxact "select (now()-xact_start)::text||' | '||state||' | '||left(query,80) from pg_stat_activity where xact_start is not null order by xact_start limit 5;"
@@ -909,6 +1235,58 @@ s_deps() {
       finding SKIP deps pg_connections "Не удалось получить метрики соединений PostgreSQL" "$(head -2 "$RAW_DIR/dep_pg_settings.txt" 2>/dev/null | tr '\n' ' ')" "kubectl -n $DEPS_NS exec $PG_POD -- psql -U postgres -c 'show max_connections'"
     fi
 
+    # версия PostgreSQL против требований релиза
+    local pg_num pg_major req_major=0 chart_ver_pg
+    pg_num=$(tr -dc '0-9' <"$RAW_DIR/dep_pg_server_version.txt" 2>/dev/null | head -c 6)
+    chart_ver_pg=$(printf '%s' "${ELMA_CHART:-}" | sed -n 's/^elma365-\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+    if [ -n "${chart_ver_pg:-}" ]; then
+      local cy cm; cy=$(printf '%s' "$chart_ver_pg" | awk '{print $1}')
+      cm=$(printf '%s' "$chart_ver_pg" | awk '{print $2}')
+      if [ "${cy:-0}" -gt 2026 ] || { [ "${cy:-0}" -eq 2026 ] && [ "${cm:-0}" -ge 4 ]; }; then req_major=13; fi
+    fi
+    if [ -n "${pg_num:-}" ]; then
+      pg_major=$(( pg_num / 10000 ))
+      metric pg.server_version_num "$pg_num" "show server_version_num"
+      metric pg.major "$pg_major" "show server_version_num"
+      if [ "$req_major" -gt 0 ] && [ "$pg_major" -lt "$req_major" ]; then
+        finding FAIL deps pg_version_supported "PostgreSQL $pg_major не поддерживается релизом ${ELMA_CHART:-?} (нужен ≥$req_major)" "server_version_num=$pg_num" "обновить PostgreSQL до $req_major перед апгрейдом ELMA"
+      elif [ "$pg_major" -lt 13 ]; then
+        finding WARN deps pg_version_supported "PostgreSQL $pg_major устарел (рекомендуется ≥13)" "server_version_num=$pg_num" "планировать обновление PostgreSQL"
+      else
+        finding OK deps pg_version_supported "PostgreSQL $pg_major поддерживается" "server_version_num=$pg_num" ""
+      fi
+    else
+      finding SKIP deps pg_version_supported "Версию PostgreSQL получить не удалось" "" "psql -c 'show server_version_num'"
+    fi
+
+    local pgext
+    pgext=$(awk 'NF' "$RAW_DIR/dep_pg_extensions.txt" 2>/dev/null | head -12 | tr '\n' ' ')
+    if [ -n "${pgext:-}" ]; then
+      finding INFO deps pg_extensions "Расширения PostgreSQL: $pgext" "" ""
+    fi
+
+    # зависшие транзакции: соединения кончаются не сами по себе
+    local idle_txn long_min
+    idle_txn=$(sed -n 's/.*|\([0-9][0-9]*\) idle_in_txn.*/\1/p' "$RAW_DIR/dep_pg_activity.txt" 2>/dev/null | head -1)
+    [ -n "${idle_txn:-}" ] && metric pg.idle_in_transaction "$idle_txn" "pg_stat_activity"
+    if [ "${idle_txn:-0}" -gt 30 ]; then
+      finding FAIL deps pg_idle_in_txn "Слишком много сессий в idle in transaction: $idle_txn" "pg_stat_activity" "select state,count(*) from pg_stat_activity group by 1; искать приложение, не закрывающее транзакции"
+    elif [ "${idle_txn:-0}" -gt 5 ]; then
+      finding WARN deps pg_idle_in_txn "Сессий в idle in transaction: $idle_txn" "pg_stat_activity" "проверить пул соединений и таймауты приложения"
+    elif [ -n "${idle_txn:-}" ]; then
+      finding OK deps pg_idle_in_txn "Зависших транзакций нет (idle in transaction: $idle_txn)" "" ""
+    fi
+
+    long_min=$(awk -F'|' 'NF>=2 { d=$1; gsub(/[^0-9:.]/,"",d); n=split(d,a,":"); if(n>=3){m=a[1]*60+a[2]; if(m>mx) mx=m} } END{print mx+0}' "$RAW_DIR/dep_pg_longxact.txt" 2>/dev/null)
+    [ -n "${long_min:-}" ] && metric pg.longest_xact_min "$long_min" "pg_stat_activity"
+    if [ "${long_min:-0}" -gt 30 ]; then
+      finding FAIL deps pg_long_xact "Самая долгая транзакция идёт ${long_min} мин" "$(head -2 "$RAW_DIR/dep_pg_longxact.txt" 2>/dev/null | cut -c1-160 | tr '\n' ';')" "select pid,state,now()-xact_start from pg_stat_activity order by 2 desc nulls last"
+    elif [ "${long_min:-0}" -gt 5 ]; then
+      finding WARN deps pg_long_xact "Долгая транзакция: ${long_min} мин" "$(head -1 "$RAW_DIR/dep_pg_longxact.txt" 2>/dev/null | cut -c1-160)" "проверить план запроса; не убивать без согласования"
+    elif [ -n "${long_min:-}" ]; then
+      finding OK deps pg_long_xact "Долгих транзакций нет (максимум ${long_min} мин)" "" ""
+    fi
+
     local dead_total
     dead_total=$(awk -F'|' 'NF>=3{s+=$3} END{print s+0}' "$RAW_DIR/dep_pg_deadtuples.txt" 2>/dev/null)
     [ -n "${dead_total:-}" ] && metric pg.dead_tuples_total "$dead_total" "pg_stat_user_tables"
@@ -925,8 +1303,16 @@ s_deps() {
     if grep -qiE 'FATAL|PANIC|no space left|corrupt' "$RAW_DIR/dep_pg_logs.txt" 2>/dev/null; then
       finding FAIL deps pg_logs "В журнале PostgreSQL есть критичные ошибки" "$(grep -iE 'FATAL|PANIC|no space left|corrupt' "$RAW_DIR/dep_pg_logs.txt" | tail -2 | cut -c1-160 | tr '\n' ';')" "kubectl -n $DEPS_NS logs $PG_POD --tail=300"
     fi
+
+    local pgver pgtxt
+    pgtxt=$(grep -m1 -i 'PostgreSQL' "$RAW_DIR/dep_pg_version.txt" 2>/dev/null)
+    pgver=$(printf '%s' "$pgtxt" | sed -n 's/^PostgreSQL \([0-9][0-9.]*\).*/\1/p')
+    [ -n "${pgver:-}" ] && metric pg.version "$pgver" "select version()"
+    svc_verdict deps deps_postgres pg_ \
+      "PostgreSQL жив: ${pgver:-версия?}, соединения ${totalc:-?}/${maxc:-?}" \
+      "kubectl -n $DEPS_NS exec $PG_POD -- psql -U postgres -c 'select * from pg_stat_activity'"
   else
-    finding SKIP deps pg "PostgreSQL не найден в namespace $DEPS_NS" "" "kubectl get pods -A | grep postgres"
+    finding SKIP deps deps_postgres "PostgreSQL не найден: проверять нечего" "namespace $DEPS_NS" "kubectl get pods -A | grep postgres"
   fi
 
   # --- MongoDB ---
@@ -940,18 +1326,37 @@ s_deps() {
     caps dep_mongo_repl 25 "$KUBECTL -n $DEPS_NS exec $MG_POD -- sh -c 'mongosh -u \"\$MONGODB_ROOT_USER\" -p \"\$(cat \"\$MONGODB_ROOT_PASSWORD_FILE\")\" --authenticationDatabase admin --quiet --eval \"rs.status().ok\"' 2>&1"
     caps dep_mongo_logs 25 "$KUBECTL -n $DEPS_NS logs $MG_POD --tail=200"
 
-    local mconn
+    local mconn mavail muptime m_ok=0
     mconn=$(sed -n 's/.*"cur":\([0-9]*\).*/\1/p' "$RAW_DIR/dep_mongo_server.txt" 2>/dev/null | head -1)
+    mavail=$(sed -n 's/.*"avail":\([0-9]*\).*/\1/p' "$RAW_DIR/dep_mongo_server.txt" 2>/dev/null | head -1)
+    muptime=$(sed -n 's/.*"uptime":\([0-9]*\).*/\1/p' "$RAW_DIR/dep_mongo_server.txt" 2>/dev/null | head -1)
     [ -n "${mconn:-}" ] && metric mongo.connections "$mconn" "serverStatus"
     if [ -z "${mconn:-}" ]; then
-      finding SKIP deps mongo "Не удалось получить serverStatus MongoDB" "$(head -2 "$RAW_DIR/dep_mongo_server.txt" 2>/dev/null | tr '\n' ' ')" "kubectl -n $DEPS_NS exec $MG_POD -- mongosh --eval 'db.serverStatus()'"
+      finding SKIP deps mongo_status "Не удалось получить serverStatus MongoDB" "$(head -2 "$RAW_DIR/dep_mongo_server.txt" 2>/dev/null | tr '\n' ' ')" "kubectl -n $DEPS_NS exec $MG_POD -- mongosh --eval 'db.serverStatus()'"
+    else
+      m_ok=1
+      local mpct=0 msum=0
+      msum=$(( ${mconn:-0} + ${mavail:-0} ))
+      [ "$msum" -gt 0 ] && mpct=$(( ${mconn:-0} * 100 / msum ))
+      metric mongo.connections_pct "$mpct" "serverStatus"
+      [ -n "${muptime:-}" ] && metric mongo.uptime_s "$muptime" "serverStatus"
+      if [ "$mpct" -ge 90 ]; then
+        finding FAIL deps mongo_status "Соединения MongoDB почти исчерпаны: ${mpct}% (${mconn} из ${msum})" "serverStatus connections" "проверить утечки соединений у сервисов"
+      elif [ "$mpct" -ge 80 ]; then
+        finding WARN deps mongo_status "Соединения MongoDB близко к пределу: ${mpct}% (${mconn} из ${msum})" "serverStatus connections" ""
+      fi
     fi
     # только ошибки уровня E/F, обычные WiredTiger-чекпоинты — не ошибка
     if grep -E '"s":"[EF]"' "$RAW_DIR/dep_mongo_logs.txt" 2>/dev/null | grep -qiE 'corrupt|invariant|WiredTiger error|PANIC|fatal'; then
       finding FAIL deps mongo_logs "В журнале MongoDB есть критичные записи" "$(grep -E '\"s\":\"[EF]\"' "$RAW_DIR/dep_mongo_logs.txt" | grep -iE 'corrupt|invariant|WiredTiger error|PANIC|fatal' | tail -2 | cut -c1-160 | tr '\n' ';')" "kubectl -n $DEPS_NS logs $MG_POD --tail=300"
     fi
+    if [ "$m_ok" -eq 1 ]; then
+      svc_verdict deps deps_mongo mongo_ \
+        "MongoDB жив: соединения ${mconn:-?}/${msum:-?}, uptime ${muptime:-?} с" \
+        "kubectl -n $DEPS_NS exec $MG_POD -- mongosh --eval 'db.serverStatus()'"
+    fi
   else
-    finding SKIP deps mongo "MongoDB не найден в namespace $DEPS_NS" "" ""
+    finding SKIP deps deps_mongo "MongoDB не найден: проверять нечего" "namespace $DEPS_NS" ""
   fi
 
 
@@ -969,14 +1374,26 @@ s_deps() {
     if grep -qiE 'disk_free_alarm|mem_alarm' "$RAW_DIR/dep_rq_alarms.txt" 2>/dev/null; then
       finding FAIL deps rabbitmq_alarm "RabbitMQ в состоянии тревоги (диск/память)" "$(grep -iE 'alarm' "$RAW_DIR/dep_rq_alarms.txt" | head -2 | cut -c1-160 | tr '\n' ';')" "проверить место на диске и лимит памяти RabbitMQ"
     fi
-    local dq
+    local dq qcount qmax qstuck
     dq=$(awk 'NF>=2 && $1!="name" && $1!="Timeout:" && $1!="Listing" {print $1"="$2}' "$RAW_DIR/dep_rq_queues.txt" 2>/dev/null | head -3 | tr '\n' ' ')
     [ -n "${dq:-}" ] && metric rabbitmq.queues "$dq" "rabbitmqctl"
+    qcount=$(awk 'NF>=5 && $1!="name" && $1!="Listing" && $1!="Timeout:" {n++} END{print n+0}' "$RAW_DIR/dep_rq_queues.txt" 2>/dev/null)
+    qmax=$(awk 'NF>=5 && $1!="name" && $1!="Listing" && $1!="Timeout:" {if($2+0>m) m=$2+0} END{print m+0}' "$RAW_DIR/dep_rq_queues.txt" 2>/dev/null)
+    qstuck=$(awk 'NF>=5 && $1!="name" && $1!="Listing" && $1!="Timeout:" {if($2+0>0 && $5+0==0) n++} END{print n+0}' "$RAW_DIR/dep_rq_queues.txt" 2>/dev/null)
+    metric rabbitmq.queues_count "${qcount:-0}" "rabbitmqctl"
+    metric rabbitmq.queue_max_depth "${qmax:-0}" "rabbitmqctl"
+    metric rabbitmq.queues_without_consumers "${qstuck:-0}" "rabbitmqctl"
     if grep -qiE 'econnrefused|connection refused|crashed|error' "$RAW_DIR/dep_rq_logs.txt" 2>/dev/null; then
       finding WARN deps rabbitmq_logs "В журнале RabbitMQ есть ошибки" "$(grep -iE 'error|crash' "$RAW_DIR/dep_rq_logs.txt" | tail -2 | cut -c1-160 | tr '\n' ';')" "kubectl -n $DEPS_NS logs $rqp --tail=300"
     fi
+    if [ "${qstuck:-0}" -gt 0 ]; then
+      finding WARN deps rabbitmq_stuck "Очередей с сообщениями, но без консьюмеров: $qstuck" "$(awk 'NF>=5 && $1!="name" && $1!="Listing" && $1!="Timeout:" && $2+0>0 && $5+0==0 {print $1"(msgs="$2")"}' "$RAW_DIR/dep_rq_queues.txt" 2>/dev/null | head -3 | tr '\n' ' ')" "проверить под сервиса-потребителя"
+    fi
+    svc_verdict deps deps_rabbitmq rabbitmq_ \
+      "RabbitMQ жив: очередей ${qcount:-0}, максимум сообщений в очереди ${qmax:-0}" \
+      "kubectl -n $DEPS_NS exec $rqp -- rabbitmqctl list_queues name messages consumers"
   else
-    finding SKIP deps rabbitmq "RabbitMQ не найден в namespace $DEPS_NS" "" ""
+    finding SKIP deps deps_rabbitmq "RabbitMQ не найден: проверять нечего" "namespace $DEPS_NS" ""
   fi
 
   # --- MinIO ---
@@ -991,8 +1408,36 @@ s_deps() {
     if grep -qiE 'no space|disk full|insufficient storage|I/O error' "$RAW_DIR/dep_minio_logs.txt" 2>/dev/null; then
       finding FAIL deps minio_disk "MinIO сообщает о проблемах с диском" "$(grep -iE 'no space|insufficient|I/O error' "$RAW_DIR/dep_minio_logs.txt" | tail -2 | cut -c1-160 | tr '\n' ';')" "df -h; du -sh /var/lib/docker/volumes"
     fi
+
+    # бакеты и их размеры
+    local mbuckets msize
+    mbuckets=$(awk '$1 ~ /^d/ && $NF !~ /^\.\.?$/ && $NF !~ /^\.minio/ {n++} END{print n+0}' "$RAW_DIR/dep_minio_data.txt" 2>/dev/null)
+    msize=$(awk '/\/data\//{print $1}' "$RAW_DIR/dep_minio_data.txt" 2>/dev/null | head -1)
+    metric minio.buckets "${mbuckets:-0}" "ls /data"
+    [ -n "${msize:-}" ] && metric minio.data_size "$msize" "du -sh"
+    svc_verdict deps deps_minio minio_ \
+      "MinIO отвечает: бакетов ${mbuckets:-0}, объём ${msize:-?}" \
+      "kubectl -n $DEPS_NS exec $mnp -- ls -la /data"
+
+    # maintenance/ — единственный признак работающего бэкапа на Standard
+    caps dep_minio_maintenance 25 \
+      "$KUBECTL -n $DEPS_NS exec $mnp -- sh -c 'ls -la --time-style=+%s /data/*/maintenance/ 2>/dev/null | tail -8' 2>&1"
+    local mnt_epoch mnt_name mnt_age_h=""
+    mnt_epoch=$(awk '$1 ~ /^-/ && $6 ~ /^[0-9]{9,}$/ {print $6}' "$RAW_DIR/dep_minio_maintenance.txt" 2>/dev/null | sort -rn | head -1)
+    mnt_name=$(awk -v e="${mnt_epoch:-}" '$1 ~ /^-/ && $6==e {print $7}' "$RAW_DIR/dep_minio_maintenance.txt" 2>/dev/null | head -1)
+    if [ -n "${mnt_epoch:-}" ]; then
+      mnt_age_h=$(( ( $(date +%s) - mnt_epoch ) / 3600 ))
+      metric backup.minio_age_hours "$mnt_age_h" "minio maintenance/"
+      if [ "$mnt_age_h" -gt 72 ]; then
+        finding WARN deps minio_maintenance "Последний объект бэкапа в maintenance/ старше ${mnt_age_h} ч" "${mnt_name:-?} (${mnt_age_h} ч)" "проверить планировщик бэкапов ELMA365"
+      else
+        finding OK deps minio_maintenance "Бэкап в maintenance/ есть: ${mnt_name:-?} (${mnt_age_h} ч назад)" "" ""
+      fi
+    else
+      finding SKIP deps minio_maintenance "В maintenance/ нет доступных объектов (или бэкенд не поддерживает просмотр)" "$(head -1 "$RAW_DIR/dep_minio_maintenance.txt" 2>/dev/null)" "проверить бэкапы через ELMA365"
+    fi
   else
-    finding SKIP deps minio "MinIO не найден в namespace $DEPS_NS" "" ""
+    finding SKIP deps deps_minio "MinIO не найден: проверять нечего" "namespace $DEPS_NS" ""
   fi
 
   # --- Valkey / Redis ---
@@ -1027,30 +1472,92 @@ s_deps() {
     if grep -qiE 'Can.t save in background|MISCONF|OOM command not allowed' "$RAW_DIR/dep_valkey_logs.txt" 2>/dev/null; then
       finding FAIL deps valkey_logs "Valkey не может сохранять данные или не хватает памяти" "$(grep -iE 'MISCONF|OOM command' "$RAW_DIR/dep_valkey_logs.txt" | tail -2 | cut -c1-160 | tr '\n' ';')" "проверить диск и maxmemory"
     fi
+    local vused_txt vmax_txt
+    vused_txt=$(printf '%s' "${used:-0}" | awk '{printf "%.1f МБ", $1/1048576}')
+    if [ -n "${maxm:-}" ] && [ "${maxm:-0}" -gt 0 ]; then
+      vmax_txt=$(printf '%s' "$maxm" | awk '{printf "%.1f МБ", $1/1048576}')
+    else
+      vmax_txt="без лимита"
+    fi
+    local vmem_msg="занято ${vused_txt}"
+    [ "${maxm:-0}" -gt 0 ] && vmem_msg="$vmem_msg из $vmax_txt"
+    svc_verdict deps deps_valkey valkey_ \
+      "Valkey жив: $vmem_msg, вытеснено ключей ${evicted:-0}" \
+      "kubectl -n $DEPS_NS exec $vkp -- redis-cli INFO memory"
   else
-    finding SKIP deps valkey "Valkey/Redis не найден в namespace $DEPS_NS" "" ""
+    finding SKIP deps deps_valkey "Valkey/Redis не найден: проверять нечего" "namespace $DEPS_NS" ""
   fi
+
+  # агрегат по разделу: не может быть зеленее худшей проверки
+  svc_verdict deps deps_all "" \
+    "Все зависимости отвечают" "проверить конкретную FAIL/WARN-проверку deps_*"
 }
 
 s_backup_update() {
   section "7. Бэкапы и обновления"
-  local bdir="${ELMA365_BACKUP_DIR:-/opt/elma365/backups}"
-  caps backup_listing 20 "ls -la $bdir 2>/dev/null | tail -20"
-  caps backup_files 20 "find $bdir -maxdepth 1 -type f -name '*.zip' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -5"
 
-  local newest
-  newest=$(awk 'NR==1{print $1}' "$RAW_DIR/backup_files.txt" 2>/dev/null | grep -E '^[0-9]{9,}' || true)
+  # Бэкап ищется по нескольким источникам: переменная установки, /backup
+  # (значение вендора по умолчанию), старый путь и MinIO maintenance/.
+  local candidates="${ELMA365_BACKUP_DIR:-} /backup /opt/elma365/backups /var/lib/elma365/backup"
+  local d loc_list="" found_dirs=""
+  for d in $candidates; do
+    [ -n "$d" ] || continue
+    if [ -d "$d" ]; then found_dirs="$found_dirs $d"; fi
+  done
+  local checked; checked=$(printf '%s' "$candidates" | tr ' ' ',')
+  if [ -n "$found_dirs" ]; then
+    finding INFO backup backup_locations "Каталоги бэкапов найдены:$found_dirs" "проверено: $checked" ""
+  else
+    finding INFO backup backup_locations "Каталогов бэкапов нет" "проверено: $checked" "бэкап может лежать в S3/MinIO или на внешнем хранилище"
+  fi
+
+  local newest="" newest_dir="" id
+  for d in $found_dirs; do
+    id="backup_files_$(printf '%s' "$d" | tr '/' '_')"
+    caps "$id" 20 "find $d -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -5"
+    local top
+    top=$(awk 'NR==1{print $1}' "$RAW_DIR/$id.txt" 2>/dev/null | grep -E '^[0-9]{9,}' || true)
+    if [ -n "${top:-}" ]; then
+      if [ -z "$newest" ] || [ "${top%.*}" -gt "${newest%.*}" ]; then
+        newest=$top; newest_dir=$d
+      fi
+    fi
+  done
+  [ -n "$found_dirs" ] && caps backup_listing 20 "ls -la $(printf '%s' "$found_dirs" | awk '{print $1}') 2>/dev/null | tail -20"
+
+  # возраст инстанса: namespace = момент установки
+  local inst_age_h=""
+  if [ -n "$APP_NS" ] && [ "$KUBE_OK" -eq 1 ]; then
+    local created; created=$(kout "$KUBECTL get ns $APP_NS -o jsonpath='{.metadata.creationTimestamp}'" 2>/dev/null)
+    local cts; cts=$(date -d "$created" +%s 2>/dev/null || true)
+    [ -n "${cts:-}" ] && inst_age_h=$(( ( $(date +%s) - cts ) / 3600 ))
+    [ -n "${inst_age_h:-}" ] && metric env.instance_age_hours "$inst_age_h" "namespace creationTimestamp"
+  fi
+
   if [ -n "${newest:-}" ]; then
-    local age_h
-    age_h=$(( ( $(date +%s) - ${newest%.*} ) / 3600 ))
-    metric backup.age_hours "$age_h" "$bdir"
+    local age_h; age_h=$(( ( $(date +%s) - ${newest%.*} ) / 3600 ))
+    metric backup.age_hours "$age_h" "$newest_dir"
     if [ "$age_h" -gt 72 ]; then
-      finding WARN backup freshness "Последний бэкап старше ${age_h} ч" "$bdir" "проверить планировщик бэкапов ELMA365"
+      finding WARN backup freshness "Последний бэкап старше ${age_h} ч" "$newest_dir" "проверить планировщик бэкапов ELMA365"
     else
-      finding OK backup freshness "Последний бэкап ${age_h} ч назад" "" ""
+      finding OK backup freshness "Последний бэкап ${age_h} ч назад ($newest_dir)" "" ""
     fi
   else
-    finding SKIP backup freshness "Не удалось найти бэкапы" "$bdir" "проверить ELMA365_BACKUP_DIR и cron"
+    # на Standard единственный рабочий признак — объекты в maintenance/
+    local minio_age
+    minio_age=$(awk -F'\t' '$1=="backup.minio_age_hours"{v=$2} END{print v}' "$METRICS" 2>/dev/null)
+    if [ -n "${minio_age:-}" ]; then
+      metric backup.age_hours "$minio_age" "minio maintenance/"
+      if [ "$minio_age" -gt 72 ]; then
+        finding WARN backup freshness "Последний бэкап в MinIO старше ${minio_age} ч" "maintenance/" "проверить планировщик бэкапов ELMA365"
+      else
+        finding OK backup freshness "Последний бэкап в MinIO ${minio_age} ч назад" "" ""
+      fi
+    elif [ -n "${inst_age_h:-}" ] && [ "$inst_age_h" -ge 168 ]; then
+      finding WARN backup freshness "Бэкапов не найдено, при этом инстанс работает $((inst_age_h/24)) дн" "проверено: $checked + MinIO maintenance/" "настроить и проверить бэкап: без него восстановление невозможно"
+    else
+      finding SKIP backup freshness "Бэкапов не найдено" "проверено: $checked + MinIO maintenance/" "проверить ELMA365_BACKUP_DIR, cron и S3"
+    fi
   fi
 }
 
@@ -1169,6 +1676,29 @@ cross_rules() {
         "Сервис расширения не может подключиться к БД" \
         "журналов с отказом подключения: $applet_logs; secretMappings: $applet_maps" \
         "проверить адрес БД в env сервиса и доступность postgres-0"
+    fi
+  fi
+
+  # Эпизод массовых рестартов совпадает с перезагрузкой хоста?
+  # Тогда это не N отказов, а один ребут — и разбирать надо его.
+  local ep_min reboot_hit
+  ep_min=$(awk -F'|' 'NF>=4 && $3 ~ /^20/ {print substr($3,1,16)}' "$RAW_DIR/k8s_pod_laststate.txt" 2>/dev/null \
+    | sort | uniq -c | sort -rn | head -1 | awk '{print $2}')
+  if [ -n "${ep_min:-}" ]; then
+    local i t ep_ts
+    ep_ts=$(date -d "$ep_min" +%s 2>/dev/null || true)
+    for i in -5 -4 -3 -2 -1 0 1 2 3 4 5; do
+      [ -n "${ep_ts:-}" ] || break
+      t=$(date -d "@$(( ep_ts + i * 60 ))" "+%b %e %H:%M" 2>/dev/null || true)
+      [ -n "${t:-}" ] || continue
+      reboot_hit=$(awk -v pat="$t" 'index($0, pat) {print; exit}' "$RAW_DIR/host_reboots.txt" 2>/dev/null)
+      [ -n "${reboot_hit:-}" ] && break
+    done
+    if [ -n "${reboot_hit:-}" ]; then
+      finding INFO correlation correlation_reboot_episode \
+        "Массовые рестарты совпадают с перезагрузкой хоста: $ep_min" \
+        "$(printf '%s' "$reboot_hit" | cut -c1-160)" \
+        "это не отказ сервисов: разбирать причину перезагрузки, а не каждый под"
     fi
   fi
 }
@@ -1360,6 +1890,7 @@ print_banner() {
 
 main() {
   detect_environment
+  detect_privileges
   detect_analyzer
 
   if [ "$FETCH_ANALYZER" -eq 1 ]; then

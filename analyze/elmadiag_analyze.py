@@ -21,7 +21,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 # Порядок слоёв: чем ниже слой, тем важнее его отказ как причина.
 LAYER_WEIGHT = {
@@ -304,6 +304,25 @@ def rule_restart_episode(rep, hyps):
     top = sorted(buckets.items(), key=lambda kv: -len(kv[1]))[0]
     if len(top[1]) >= 3:
         per_pod = ["pod_restarts_" + x.replace("/", ".") for x in top[1]]
+        # если эпизод совпал с перезагрузкой хоста — это уже не гипотеза о причине,
+        # а установленный факт, и разбирать надо перезагрузку
+        reboot = [f for f in rep.findings if f.get("check") == "correlation_reboot_episode"]
+        if reboot:
+            add(
+                hyps,
+                "Перезапуски %s — следствие перезагрузки хоста, а не отказ сервисов"
+                % top[0],
+                "одновременно перезапускались: "
+                + ", ".join(top[1][:6])
+                + "; "
+                + (reboot[0].get("evidence") or "совпадение с last -x reboot"),
+                "найти причину перезагрузки: last -x reboot, journalctl -b -1 -p err; "
+                "каждый под разбирать не нужно",
+                "high",
+                235,
+                supersedes=tuple(per_pod) + ("correlation_reboot_episode",),
+            )
+            return
         add(
             hyps,
             "Массовые перезапуски в одну минуту (%s): общий эпизод, а не независимые отказы"

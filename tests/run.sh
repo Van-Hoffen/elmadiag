@@ -81,6 +81,39 @@ else
   bad "пустой отчёт" "падение на минимальных данных"
 fi
 
+# 5. маскирование секретов: единственный барьер между отчётом и утечкой
+rfn="$tmp/redact.sh"
+sed -n '/^redact_stream()/,/^}/p' elmadiag.sh >"$rfn"
+if [ -s "$rfn" ]; then
+  # shellcheck disable=SC1090
+  . "$rfn"
+
+  check_redact() { # описание вход запрещённое_подстрока
+    local desc="$1" input="$2" secret="$3" out
+    out=$(printf '%s\n' "$input" | redact_stream)
+    if printf '%s' "$out" | grep -qF "$secret"; then
+      bad "маскирование: $desc" "утекло: $secret"
+    else
+      ok "маскирование: $desc" "скрыто"
+    fi
+  }
+
+  check_redact "пароль в URL" "postgres://elma:S3cr3tPw@db:5432/elma" "S3cr3tPw"
+  check_redact "APP_PASSWORD=" "APP_PASSWORD=hunter2" "hunter2"
+  check_redact "password: \"...\"" 'password: "abc123"' "abc123"
+  check_redact "Bearer-токен" "Authorization: Bearer eyJhbGciOi.xyz" "eyJhbGciOi.xyz"
+  check_redact "приватный ключ" "-----BEGIN RSA PRIVATE KEY----- MIIEow" "MIIEow"
+  check_redact "e-mail" "admin@example.com" "admin@"
+
+  out=$(printf '%s\n' "Обычный текст: соединений 788 из 2000" | redact_stream)
+  case "$out" in
+    *"788 из 2000"*) ok "маскирование: полезное" "не тронуто" ;;
+    *) bad "маскирование" "испорчен обычный текст: $out" ;;
+  esac
+else
+  bad "маскирование" "функция redact_stream не найдена"
+fi
+
 printf '\n'
 if [ "$fail" -eq 0 ]; then
   echo "Все проверки пройдены."

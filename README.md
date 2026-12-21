@@ -32,13 +32,13 @@ sudo ./elmadiag.sh
 |--------|-----------------|
 | 0. Контекст | ОС, uptime, установка, namespace приложения, helm-релизы |
 | 1. Хост | диск и inode, память, swap, load, OOM в dmesg, PSI, лимиты, sysctl, часы, сеть, firewall, systemd |
-| 2. Docker | версия, daemon.json, место, контейнеры, рестарты ELMA, внутренний runtime |
-| 3. K8s: ядро | readyz, узлы и условия, сертификаты, kube-system, CoreDNS |
+| 2. Docker | демон и cgroup driver, контейнеры (running/exited/unhealthy), место и незанятые образы, рестарты ELMA, внутренний runtime |
+| 3. K8s: ядро | readyz, etcd, узлы, сертификаты PKI (в node-контейнере KinD), журнал kubelet, kube-system, CoreDNS |
 | 4. K8s: нагрузки | поды, рестарты, `lastState`, CrashLoop, PVC, jobs, события |
 | 4.1 Переносимые сервисы | расширения в `elma365-applets`: env у контейнеров, `secretMappings` в `elma365-babysitter-config` |
 | 5. ELMA | helm-релиз, деплойменты, `deploy`-под, миграции, ошибки в журналах |
-| 6. Зависимости | PostgreSQL, MongoDB, RabbitMQ, MinIO, Valkey/Redis |
-| 7. Бэкапы | свежесть бэкапа |
+| 6. Зависимости | PostgreSQL (версия, соединения, транзакции), MongoDB, RabbitMQ (очереди без консьюмеров), MinIO, Valkey/Redis — с вердиктом и числом при норме |
+| 7. Бэкапы | четыре источника каталогов + MinIO `maintenance/` + возраст инстанса |
 | 8. HTTP | ответ приложения по IP/Host, DNS |
 | 9. Журналы | `logs --previous` для проблемных подов |
 
