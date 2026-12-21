@@ -52,7 +52,27 @@ else
   bad "report.md" "не создан"
 fi
 
-# 3. пустой отчёт не должен падать
+# 3. переносимый сервис без секретов: одна конкретная гипотеза вместо
+#    «под не запускается» + «нет secretMappings»
+tmp2=$(mktemp -d "${TMPDIR:-/tmp}/elmadiag-applet.XXXXXX") || exit 2
+trap 'rm -rf "$tmp" "$tmp2"' EXIT
+cp -a tests/fixtures/applet-secrets/. "$tmp2/"
+rm -f "$tmp2/report.md" "$tmp2/hypotheses.tsv"
+
+if ./analyze/elmadiag_analyze.py --report-dir "$tmp2" >/dev/null 2>&1; then
+  n=$(awk 'END{print NR+0}' "$tmp2/hypotheses.tsv")
+  t=$(sed -n '1p' "$tmp2/hypotheses.tsv" | cut -f3)
+  [ "${n:-0}" -eq 1 ] && ok "секреты applet: без дублей" "одна гипотеза" \
+    || bad "секреты applet" "ожидалась 1 гипотеза, получено $n"
+  case "$t" in
+    *"секрет"*) ok "секреты applet: причина" "названа нехватка secretMappings" ;;
+    *) bad "секреты applet" "получено: $t" ;;
+  esac
+else
+  bad "секреты applet" "анализатор упал на фикстуре"
+fi
+
+# 4. пустой отчёт не должен падать
 mkdir -p "$tmp/empty"
 printf 'OK\thost\tdisk_root\tВсё в норме\t\t\n' >"$tmp/empty/findings.tsv"
 if ./analyze/elmadiag_analyze.py --report-dir "$tmp/empty" >/dev/null 2>&1; then

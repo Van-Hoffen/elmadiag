@@ -21,7 +21,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # Порядок слоёв: чем ниже слой, тем важнее его отказ как причина.
 LAYER_WEIGHT = {
@@ -537,6 +537,64 @@ def rule_crashloop(rep, hyps):
     )
 
 
+def rule_applet_secrets(rep, hyps):
+    """Переносимый сервис ELMA не стартует, потому что ему не передали секреты."""
+    pods = [
+        e for e in rep.entities if e["kind"] == "pod" and e["ns"] == "elma365-applets"
+    ]
+    if not pods:
+        return
+    mappings = rep.num("applets.secret_mappings", 0) or 0
+    if mappings > 0:
+        return
+    cl = [
+        p
+        for p in pods
+        if "CrashLoop" in (p.get("extra") or "") or "CrashLoop" in (p["status"] or "")
+    ]
+    if not cl:
+        return
+    noenv = rep.num("applets.without_env", 0) or 0
+    worst = sorted(cl, key=lambda e: -int(e["restarts"] or 0))[0]
+    log = rep.raw("podlog_elma365-applets_" + worst["name"])
+    hit = re.search(
+        r"(fail connect to db[^\n]*|dial tcp [^\s]*:(?:5432|27017|5672|6379)[^\n]*connection refused)",
+        log,
+        re.IGNORECASE,
+    )
+    short = worst["name"]
+    if len(short) > 34:
+        short = short.split("-")[0] + "-…"
+    ev = [
+        "под: %s" % worst["name"],
+        "подов в CrashLoop в elma365-applets: %d" % len(cl),
+        "без env: %d" % int(noenv),
+        "secretMappings в elma365-babysitter-config: 0",
+        "рестартов: %s" % worst["restarts"],
+    ]
+    if hit:
+        ev.append(hit.group(1)[:140])
+    super_list = [
+        "applet_secret_mappings",
+        "applet_missing_secrets",
+        "applet_db_unreachable",
+    ]
+    for p in cl[:4]:
+        super_list.append("pod_wait_elma365-applets.%s" % p["name"])
+        super_list.append("applet_no_env_%s" % p["name"])
+    add(
+        hyps,
+        "Переносимому сервису не переданы секреты: %s" % short,
+        "; ".join(ev),
+        "создать Secret в elma365-applets и прописать secretMappings в "
+        "cm/elma365-babysitter-config; подробно: "
+        "elma365.com/ru/help/platform/configmap-secrets.html",
+        "high" if hit else "medium",
+        170 if hit else 120,
+        supersedes=tuple(super_list),
+    )
+
+
 def rule_all_good(rep, hyps):
     if hyps:
         return
@@ -560,6 +618,7 @@ def analyze(rep):
     rule_certs(rep, hyps)
     rule_restart_episode(rep, hyps)
     rule_crashloop(rep, hyps)
+    rule_applet_secrets(rep, hyps)
     rule_disk(rep, hyps)
     rule_pg(rep, hyps)
     rule_valkey(rep, hyps)
@@ -662,8 +721,8 @@ def render(rep, hyps, path):
     a("")
     if nf:
         a(
-            "**Обнаружены критичные отклонения: %d.** Порядок гипотез — от наиболее "
-            "вероятной причины к следствиям." % nf
+            "**Провалено проверок (FAIL): %d.** Гипотезы ниже сводят их к вероятным "
+            "причинам; число причин может быть меньше числа проверок." % nf
         )
     elif nw:
         a("**Критичных отклонений нет, есть предупреждения: %d.**" % nw)

@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.0.0"
+VERSION="2.1.0"
 
 # --- значения по умолчанию ---------------------------------------------------
 REPORT_DIR=""
@@ -718,6 +718,70 @@ EOF
   caps k8s_top_nodes 20 "$KUBECTL top nodes 2>&1 | head -10"
 }
 
+s_applets() {
+  section "4.1 Переносимые сервисы (elma365-applets)"
+  s_k8s_supported || return 0
+
+  local ans="elma365-applets"
+  if ! kout "$KUBECTL get ns $ans --no-headers" | grep -q .; then
+    finding SKIP k8s-workloads applets "Namespace $ans отсутствует: расширения не развёрнуты" "" ""
+    return 0
+  fi
+
+  caps applet_deployments 25 "$KUBECTL get deploy -n $ans -o wide 2>&1"
+  caps applet_babysitter_cfg 20 "$KUBECTL get cm elma365-babysitter-config -n $ans -o yaml 2>&1"
+  caps applet_secrets 20 "$KUBECTL get secrets -n $ans --no-headers 2>&1"
+
+  # Секреты, которые babysitter прокидывает сервисам, задаются картой
+  # secretMappings в этом ConfigMap. Пустая карта = сервис не получит env.
+  local mappings=0
+  if ! grep -qiE 'NotFound|not found|Error from server' "$RAW_DIR/applet_babysitter_cfg.txt" 2>/dev/null; then
+    mappings=$(awk '
+      /^data:/ {d=1; next}
+      d && /^[^ ]/ {d=0}
+      d && /^  [A-Za-z0-9_.-]+:/ {
+        v=$0; sub(/^  [A-Za-z0-9_.-]+: */, "", v)
+        if (v != "" && v != "\"\"" && v != "{}" && v != "null") n++
+      }
+      END {print n+0}' "$RAW_DIR/applet_babysitter_cfg.txt" 2>/dev/null)
+  fi
+
+  # у переносимого сервиса не должно быть пусто в env и envFrom
+  local total=0 with_env=0 p envnames
+  for p in $(awk -F'\t' '$1=="pod" && $2=="elma365-applets" {print $3}' "$ENTITIES" 2>/dev/null | head -20); do
+    total=$((total + 1))
+    envnames=$(kout "$KUBECTL get pod $p -n $ans -o jsonpath='{.spec.containers[*].env[*].name}{.spec.containers[*].envFrom[*].secretRef.name}{.spec.containers[*].envFrom[*].configMapRef.name}'" | tr -d '\n')
+    if [ -n "$envnames" ]; then
+      with_env=$((with_env + 1))
+    else
+      finding WARN k8s-workloads "applet_no_env_$p" "Переносимому сервису не передаются переменные окружения: $p" "env и envFrom в спецификации пода пусты" "kubectl -n $ans get pod $p -o yaml; сверить с cm/elma365-babysitter-config"
+    fi
+  done
+
+  metric applets.count "$total" "kubectl get pods -n $ans"
+  metric applets.without_env "$((total - with_env))" "kubectl get pod -o jsonpath"
+  metric applets.secret_mappings "$mappings" "kubectl get cm elma365-babysitter-config"
+
+  if [ "$total" -eq 0 ]; then
+    finding OK k8s-workloads applets "Переносимых сервисов нет" "" ""
+    return 0
+  fi
+
+  if [ "$mappings" -eq 0 ] && [ "$((total - with_env))" -gt 0 ]; then
+    finding FAIL k8s-workloads applet_secret_mappings \
+      "Сервисам расширений не назначено ни одного секрета: elma365-babysitter-config пуст" \
+      "подов: $total, из них без env: $((total - with_env)), secretMappings: 0" \
+      "добавить secretMappings в cm/elma365-babysitter-config (elma365.com/ru/help/platform/configmap-secrets.html)"
+  elif [ "$mappings" -eq 0 ]; then
+    finding WARN k8s-workloads applet_secret_mappings \
+      "В elma365-babysitter-config нет ни одного secretMappings" \
+      "подов: $total, secretMappings: 0" \
+      "проверить, не нужны ли сервисам секреты (БД, SMTP, ключи)"
+  else
+    finding OK k8s-workloads applet_secret_mappings "Сервисам расширений назначено секретов: $mappings" "" ""
+  fi
+}
+
 s_elma() {
   section "5. Приложение ELMA365"
   s_k8s_supported || return 0
@@ -1029,13 +1093,24 @@ s_logs() {
   section "9. Журналы проблемных подов"
   s_k8s_supported || return 0
   local n=0
+  # Сначала те, кто падал чаще всех: сортировка по числу рестартов, чтобы
+  # лимит не съедали поды control-plane с их постоянными 28 рестартами.
   while IFS=$'\t' read -r kind ns name status restarts age extra; do
     [ "$kind" = "pod" ] || continue
     [ "${restarts:-0}" -ge 5 ] || continue
     n=$((n+1))
-    [ "$n" -gt 8 ] && break
-    kcaps "podlog_${ns}_${name}" "25 -n $ns logs $name --tail=120 --previous"
-  done <"$ENTITIES"
+    [ "$n" -gt 12 ] && break
+    kcaps "podlog_${ns}_${name}" 25 "-n $ns logs $name --tail=120 --previous"
+  done < <(awk -F'\t' '$1=="pod" && ($5+0) >= 5' "$ENTITIES" 2>/dev/null | sort -t$'\t' -k5,5nr)
+  if [ "$n" -eq 0 ]; then
+    # поды в CrashLoopBackOff могли не попасть в entities с рестартами
+    while IFS=$'\t' read -r ns name; do
+      [ -n "${ns:-}" ] || continue
+      n=$((n+1))
+      [ "$n" -gt 12 ] && break
+      kcaps "podlog_${ns}_${name}" 25 "-n $ns logs $name --tail=120 --previous"
+    done < <(awk -F'\t' '$3 ~ /^pod_wait_/ {sub(/^pod_wait_/,"",$3); i=index($3,"."); if (i>0) print substr($3,1,i-1)"\t"substr($3,i+1)}' "$FINDINGS" 2>/dev/null)
+  fi
   if [ "$n" -eq 0 ]; then
     finding OK logs podlogs "Подозрительных подов для снятия журналов нет" "" ""
   fi
@@ -1074,6 +1149,27 @@ cross_rules() {
   dep_down=$(awk -F'\t' '$1=="deps" && $2=="FAIL"{c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
   if [ "${http_code:-0}" -ge 500 ] && [ "${dep_down:-0}" -gt 0 ]; then
     finding WARN correlation http_vs_deps "Ошибка HTTP при неисправных зависимостях — причина, скорее всего, в них, а не в ingress" "http=$http_code, FAIL в deps=$dep_down" "начать с зависимостей"
+  fi
+
+  # Переносимый сервис падает, потому что ему не передали секреты:
+  # лог упирается в локальную БД, а карта secretMappings пуста.
+  local applet_wait applet_maps applet_logs
+  applet_wait=$(awk -F'\t' '$3 ~ /^pod_wait_elma365-applets\./ {c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
+  applet_maps=$(mnum applets.secret_mappings)
+  applet_maps=${applet_maps:-0}
+  if [ "${applet_wait:-0}" -gt 0 ]; then
+    applet_logs=$(grep -lE 'fail connect to db|dial tcp [^ ]*:(5432|27017|5672|6379).*(connection refused|no such host)' "$RAW_DIR"/podlog_elma365-applets_*.txt 2>/dev/null | awk 'END{print NR+0}')
+    if [ "${applet_logs:-0}" -gt 0 ] && [ "$applet_maps" -eq 0 ]; then
+      finding FAIL correlation applet_missing_secrets \
+        "Сервису расширения не переданы секреты: контейнер ищет БД на localhost, а secretMappings в elma365-babysitter-config пуст" \
+        "подов в CrashLoop в elma365-applets: $applet_wait; журналов с отказом подключения: $applet_logs; secretMappings: 0" \
+        "создать Secret в elma365-applets и прописать secretMappings; шаги: elma365.com/ru/help/platform/configmap-secrets.html"
+    elif [ "${applet_logs:-0}" -gt 0 ]; then
+      finding WARN correlation applet_db_unreachable \
+        "Сервис расширения не может подключиться к БД" \
+        "журналов с отказом подключения: $applet_logs; secretMappings: $applet_maps" \
+        "проверить адрес БД в env сервиса и доступность postgres-0"
+    fi
   fi
 }
 
@@ -1136,7 +1232,7 @@ render_report_bash() {
     if [ "$nf" -eq 0 ] && [ "$nw" -eq 0 ]; then
       echo "**Критичных отклонений не обнаружено.**"
     elif [ "$nf" -gt 0 ]; then
-      echo "**Обнаружены критичные отклонения: $nf.** Начните с гипотез ниже."
+      echo "**Провалено проверок (FAIL): $nf.** Гипотезы ниже сводят их к вероятным причинам."
     else
       echo "**Критичных отклонений нет, но есть предупреждения: $nw.**"
     fi
@@ -1288,6 +1384,7 @@ main() {
   s_docker
   s_k8s_core
   s_k8s_workloads
+  s_applets
   s_elma
   s_deps
   s_backup_update

@@ -1,0 +1,5 @@
+2026/12/21 18:23:09 main.go:14: === Starting runner ===
+2026/12/21 18:23:09 main.go:19: Migration command: up
+2026/12/21 18:23:09 main.go:22: Running database migrations...
+fail connect to db: fail connect to db: dial tcp [::1]:5432: connect: connection refused
+2026/12/21 18:23:09 main.go:29: Migration failed with error: exit status 1

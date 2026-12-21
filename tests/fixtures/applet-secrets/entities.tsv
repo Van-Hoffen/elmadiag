@@ -1,0 +1,2 @@
+pod	elma365-applets	audit-abc	Running	4464		node=k8s-elma365-control-plane reason=CrashLoopBackOff
+pod	elma365-gq4guz	deploy-dd9478f7b-977gg	Running	0		node=k8s-elma365-control-plane reason=

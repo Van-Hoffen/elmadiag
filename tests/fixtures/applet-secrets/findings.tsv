@@ -1,0 +1,4 @@
+FAIL	k8s-workloads	pod_wait_elma365-applets.audit-abc	Под не может запуститься: elma365-applets/audit-abc (CrashLoopBackOff)	restarts=4464 phase=Running	kubectl -n elma365-applets logs audit-abc --previous
+FAIL	k8s-workloads	applet_secret_mappings	Сервисам расширений не назначено ни одного секрета: elma365-babysitter-config пуст	подов: 1, из них без env: 1, secretMappings: 0	добавить secretMappings
+OK	k8s-workloads	pods_not_running	Все поды в Running/Succeeded (79)		
+OK	host	disk_root	Место на корневом разделе в норме (17%)		

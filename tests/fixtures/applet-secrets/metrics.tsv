@@ -1,0 +1,10 @@
+host.hostname	elma365-test	hostname
+host.mem_available_pct	53	/proc/meminfo
+host.disk_root_used_pct	17	df
+k8s.nodes_not_ready	0	kubectl get nodes
+k8s.pvc_pending	0	kubectl get pvc -A
+elma.app_namespace	elma365-gq4guz	helm list
+applets.count	1	kubectl get pods -n elma365-applets
+applets.without_env	1	kubectl get pod -o jsonpath
+applets.secret_mappings	0	kubectl get cm elma365-babysitter-config
+env.kube_ok	1	kubectl
