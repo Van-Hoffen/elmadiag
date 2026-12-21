@@ -33,14 +33,14 @@ sudo ./elmadiag.sh
 | 0. Контекст | ОС, uptime, установка, namespace приложения, helm-релизы |
 | 1. Хост | диск и inode, память, swap, load, OOM в dmesg, PSI, лимиты, sysctl, часы, сеть, firewall, systemd |
 | 2. Docker | демон и cgroup driver, контейнеры (running/exited/unhealthy), место и незанятые образы, рестарты ELMA, внутренний runtime |
-| 3. K8s: ядро | readyz, etcd, узлы, сертификаты PKI (в node-контейнере KinD), журнал kubelet, kube-system, CoreDNS |
-| 4. K8s: нагрузки | поды, рестарты, `lastState`, CrashLoop, PVC, jobs, события |
+| 3. K8s: ядро | readyz, etcd (размер БД и задержка), узлы и их условия (память/диск/PID), сертификаты PKI (в node-контейнере KinD), журнал kubelet, kube-system, CoreDNS |
+| 4. K8s: нагрузки | поды с поправкой рестартов на возраст, `lastState`, CrashLoop, eviction, условия деплойментов, заполнение PVC, jobs, события по whitelist причин |
 | 4.1 Переносимые сервисы | расширения в `elma365-applets`: env у контейнеров, `secretMappings` в `elma365-babysitter-config` |
-| 5. ELMA | helm-релиз, деплойменты, `deploy`-под, миграции, ошибки в журналах |
-| 6. Зависимости | PostgreSQL (версия, соединения, транзакции), MongoDB, RabbitMQ (очереди без консьюмеров), MinIO, Valkey/Redis — с вердиктом и числом при норме |
+| 5. ELMA | helm-релиз, деплойменты, `deploy`-под, миграции, сверка версий образ/чарт, ошибки в журналах |
+| 6. Зависимости | PostgreSQL (версия и её поддержка, соединения, транзакции, расширения), MongoDB, RabbitMQ (очереди без консьюмеров, версия), MinIO (бакеты, `maintenance/`), Valkey/Redis — с вердиктом и числом при норме |
 | 7. Бэкапы | четыре источника каталогов + MinIO `maintenance/` + возраст инстанса |
-| 8. HTTP | ответ приложения по IP/Host, DNS |
-| 9. Журналы | `logs --previous` для проблемных подов |
+| 8. HTTP | ответ приложения по IP/Host, DNS, `/pub/v1`, срок TLS-сертификата |
+| 9. Журналы | `logs --previous` для проблемных подов, с откатом на текущий контейнер, если предыдущий журнал вытеснен |
 
 ## Два режима анализа
 
@@ -77,6 +77,8 @@ findings.tsv     level, section, check_id, message, evidence, hint
 metrics.tsv      key, value, source — числа для корреляций
 entities.tsv     kind, namespace, name, status, restarts, age, extra
 hypotheses.tsv   rank, confidence, title, evidence, next_step
+thresholds.tsv   применённые пороги (один источник для bash и python)
+diff.tsv         изменения с прошлого прогона (при --diff)
 raw/             сырые выводы, с маскированием (чувствительные)
 commands.tsv     что запускалось, код возврата, время
 analyzer.log     журнал python-анализа
@@ -113,6 +115,7 @@ analyzer.log     журнал python-анализа
     --max-size-mb N     лимит сырых данных (50)
     --retention-days N  хранение отчётов (14, 0 = вечно)
     --target-ip/--target-port/--host-header   HTTP-проверка
+    --diff [DIR]        сравнить с предыдущим отчётом (по умолчанию — последний в каталоге)
     --analyze [DIR]     только анализ
     --analyzer PATH     путь к анализатору
     --fetch-analyzer    скачать анализатор
@@ -121,6 +124,10 @@ analyzer.log     журнал python-анализа
     --archive           упаковать в tar.gz
 -y, --yes  -q, --quiet  -v, --verbose
 ```
+
+Пороги проверок лежат в `thresholds.tsv` внутри отчёта: их видно в отчёте и
+по ним же считает python-анализатор, поэтому bash- и python-режим не могут
+разойтись в оценке.
 
 Коды выхода: `0` — отклонений нет, `1` — есть WARN/FAIL, `2` — ошибка запуска,
 `3` — сбор неполный (бюджет/доступ).

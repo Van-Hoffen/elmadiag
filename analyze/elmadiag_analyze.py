@@ -21,7 +21,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 # Порядок слоёв: чем ниже слой, тем важнее его отказ как причина.
 LAYER_WEIGHT = {
@@ -56,6 +56,30 @@ CRITICAL_HINTS = (
 
 
 class Report(object):
+    # пороги по умолчанию; перекрываются файлом thresholds.tsv из отчёта,
+    # который пишет elmadiag.sh — чтобы bash и python судили одинаково
+    TH_DEFAULTS = {
+        "mem_avail_crit": 10,
+        "mem_avail_warn": 15,
+        "disk_warn": 80,
+        "disk_crit": 90,
+        "pg_conn_warn": 80,
+        "pg_conn_crit": 95,
+        "valkey_warn": 85,
+        "valkey_crit": 95,
+        "pvc_warn": 80,
+        "pvc_crit": 90,
+        "backup_hours": 72,
+        "tls_warn_days": 30,
+        "tls_crit_days": 7,
+        "pki_warn_days": 30,
+        "pki_crit_days": 7,
+        "etcd_warn": 80,
+        "etcd_crit": 90,
+        "restart_fail": 50,
+        "restart_warn": 5,
+    }
+
     def __init__(self, path):
         self.path = path
         self.findings = []
@@ -63,7 +87,20 @@ class Report(object):
         self.metric_src = {}
         self.entities = []
         self.raw_cache = {}
+        self.th = dict(self.TH_DEFAULTS)
         self._load()
+
+    def _load_thresholds(self):
+        for row in self._read_tsv("thresholds.tsv"):
+            if len(row) < 2:
+                continue
+            try:
+                self.th[row[0]] = float(row[1]) if "." in row[1] else int(row[1])
+            except ValueError:
+                pass
+
+    def thv(self, key):
+        return self.th.get(key, self.TH_DEFAULTS.get(key, 0))
 
     # ---------- загрузка ----------
 
@@ -112,6 +149,7 @@ class Report(object):
                     "extra": row[6],
                 }
             )
+        self._load_thresholds()
 
     # ---------- доступ ----------
 
@@ -151,6 +189,16 @@ class Report(object):
 
     def by_level(self, level):
         return [f for f in self.findings if f["level"] == level]
+
+    def find(self, check):
+        for f in self.findings:
+            if f["check"] == check:
+                return f
+        return None
+
+    def level(self, check):
+        f = self.find(check)
+        return f["level"] if f else ""
 
     def counts(self):
         c = Counter(f["level"] for f in self.findings)
@@ -197,6 +245,9 @@ def from_findings(rep, hyps):
     for f in rep.findings:
         if f["level"] not in ("FAIL", "WARN"):
             continue
+        # diff_* — это не причина отказа, а сводка изменений; в гипотезы не идёт.
+        if f["check"].startswith("diff_"):
+            continue
         base = 60 if f["level"] == "FAIL" else 25
         layer = LAYER_WEIGHT.get(f["section"], 8)
         score = base + layer
@@ -235,7 +286,7 @@ def rule_memory(rep, hyps):
         ev.append("записей OOM в dmesg: %d" % int(oom_kernel))
     if psi:
         ev.append("PSI memory avg10=%.1f" % psi)
-    if avail < 10 and (oom_pods or oom_kernel):
+    if avail < rep.thv("mem_avail_crit") and (oom_pods or oom_kernel):
         add(
             hyps,
             "Нехватка оперативной памяти — вероятная корневая причина",
@@ -246,7 +297,7 @@ def rule_memory(rep, hyps):
             210,
             supersedes=("memory", "oom"),
         )
-    elif avail < 15:
+    elif avail < rep.thv("mem_avail_warn"):
         add(
             hyps,
             "Память близка к исчерпанию: возможны OOM и вытеснение подов",
@@ -306,7 +357,9 @@ def rule_restart_episode(rep, hyps):
         per_pod = ["pod_restarts_" + x.replace("/", ".") for x in top[1]]
         # если эпизод совпал с перезагрузкой хоста — это уже не гипотеза о причине,
         # а установленный факт, и разбирать надо перезагрузку
-        reboot = [f for f in rep.findings if f.get("check") == "correlation_reboot_episode"]
+        reboot = [
+            f for f in rep.findings if f.get("check") == "correlation_reboot_episode"
+        ]
         if reboot:
             add(
                 hyps,
@@ -341,7 +394,7 @@ def rule_disk(rep, hyps):
     pvc = rep.num("k8s.pvc_pending", 0) or 0
     if disk is None:
         return
-    if disk >= 85 and pvc == 0:
+    if disk >= rep.thv("disk_warn") and pvc == 0:
         add(
             hyps,
             "Заполнен корневой раздел, но PVC в порядке — данные лежат на другом разделе",
@@ -351,7 +404,7 @@ def rule_disk(rep, hyps):
             150,
             supersedes=("disk_root",),
         )
-    elif disk >= 85 and pvc > 0:
+    elif disk >= rep.thv("disk_warn") and pvc > 0:
         add(
             hyps,
             "Мало места на диске и не поднимаются PVC — возможен отказ хранилища",
@@ -365,7 +418,7 @@ def rule_disk(rep, hyps):
 def rule_pg(rep, hyps):
     pct = rep.num("pg.connections_pct")
     dead = rep.num("pg.dead_tuples_total", 0) or 0
-    if pct is not None and pct >= 90:
+    if pct is not None and pct >= rep.thv("pg_conn_warn"):
         add(
             hyps,
             "Почти исчерпан лимит соединений PostgreSQL",
@@ -400,7 +453,7 @@ def rule_pg(rep, hyps):
 def rule_valkey(rep, hyps):
     pct = rep.num("valkey.memory_pct")
     evicted = rep.num("valkey.evicted_keys", 0) or 0
-    if pct is not None and pct >= 90:
+    if pct is not None and pct >= rep.thv("valkey_warn"):
         add(
             hyps,
             "Память Valkey/Redis на пределе",
@@ -472,7 +525,7 @@ def rule_namespace(rep, hyps):
 
 def rule_backup(rep, hyps):
     age = rep.num("backup.age_hours")
-    if age is not None and age > 72:
+    if age is not None and age > rep.thv("backup_hours"):
         add(
             hyps,
             "Бэкапы не делаются: последний старше %d ч" % int(age),
@@ -480,6 +533,8 @@ def rule_backup(rep, hyps):
             "проверить планировщик бэкапов ELMA365 и свободное место",
             "medium",
             95,
+            "freshness",
+            supersedes={"freshness", "minio_maintenance"},
         )
 
 
@@ -597,6 +652,7 @@ def rule_applet_secrets(rep, hyps):
         "applet_secret_mappings",
         "applet_missing_secrets",
         "applet_db_unreachable",
+        "pods_not_running",
     ]
     for p in cl[:4]:
         super_list.append("pod_wait_elma365-applets.%s" % p["name"])
@@ -611,6 +667,146 @@ def rule_applet_secrets(rep, hyps):
         "high" if hit else "medium",
         170 if hit else 120,
         supersedes=tuple(super_list),
+    )
+
+
+def rule_etcd(rep, hyps):
+    pct = rep.num("k8s.etcd_db_pct")
+    lat = rep.num("k8s.etcd_request_avg_s")
+    hot_pct = pct is not None and pct >= rep.thv("etcd_warn")
+    hot_lat = lat is not None and lat >= rep.thv("etcd_fsync_warn")
+    if not (hot_pct or hot_lat):
+        return
+    parts = []
+    if pct is not None:
+        parts.append(
+            "БД %s МБ — %d%% лимита" % (rep.text("k8s.etcd_db_size_mb", "?"), pct)
+        )
+    if lat is not None:
+        parts.append("средний запрос %.3f с" % lat)
+    add(
+        hyps,
+        "etcd на пределе: кластер может уйти в read-only",
+        "; ".join(parts)
+        + " (порог %d%% и %.2f с)" % (rep.thv("etcd_warn"), rep.thv("etcd_fsync_warn")),
+        "проверить рост числа объектов, выполнить compact/defrag по регламенту вендора; "
+        "свободное место на узле",
+        "high",
+        250,
+        check="etcd_db_size",
+        supersedes=("etcd_db_size", "etcd_latency"),
+    )
+
+
+def rule_tls(rep, hyps):
+    f = rep.find("http_tls")
+    if not f:
+        return
+    days = rep.num("http.tls_days_left")
+    if f["level"] == "FAIL" and days is not None:
+        add(
+            hyps,
+            "TLS-сертификат истекает через %d дн или уже истёк" % int(days),
+            "openssl s_client: %s" % f["evidence"],
+            "обновить сертификат на балансировщике/ingress; проверить цепочку",
+            "high",
+            232,
+            check="http_tls",
+            supersedes=("http_tls",),
+        )
+    elif days is not None and 0 <= days < rep.thv("tls_warn_days"):
+        add(
+            hyps,
+            "TLS-сертификат истекает через %d дн" % int(days),
+            "openssl s_client: %s" % f["evidence"],
+            "запланировать замену сертификата заранее",
+            "medium",
+            120,
+            check="http_tls",
+            supersedes=("http_tls",),
+        )
+
+
+def rule_api(rep, hyps):
+    if rep.level("http_api") != "FAIL":
+        return
+    f = rep.find("http_api")
+    add(
+        hyps,
+        "API ELMA365 не отвечает (%s)" % rep.text("http.api_code", "?"),
+        "запрос к /pub/v1: %s" % (f["evidence"] if f else ""),
+        "проверить поды front/balancer и ingress; затем журналы deploy",
+        "high",
+        215,
+        check="http_api",
+        supersedes=("http_api",),
+    )
+
+
+def rule_host_network(rep, hyps):
+    host = rep.text("env.elma_host", "")
+    if rep.level("elma_host_resolve") == "FAIL":
+        add(
+            hyps,
+            "Имя %s не резолвится с самого хоста" % (host or "ELMA365_HOST"),
+            "getent hosts не вернул IPv4",
+            "добавить запись в /etc/hosts или DNS; без этого падает diskjockey "
+            "и зависает установка",
+            "high",
+            240,
+            check="elma_host_resolve",
+            supersedes=("elma_host_resolve",),
+        )
+    if rep.level("resolv_search") == "WARN":
+        add(
+            hyps,
+            "В resolv.conf несколько search-доменов: возможны медленные запросы",
+            rep.find("resolv_search")["evidence"],
+            "оставить один search-домен — лишние уходят в сеть Kubernetes",
+            "low",
+            60,
+            check="resolv_search",
+            supersedes=("resolv_search",),
+        )
+
+
+def rule_deploy_health(rep, hyps):
+    involved = ("k8s_deploy_conditions", "k8s_events_by_reason", "k8s_evicted")
+    bad = [
+        f
+        for f in rep.findings
+        if f["check"] in involved and f["level"] in ("WARN", "FAIL")
+    ]
+    if not bad:
+        return
+    # если уже есть точный диагноз по конкретному поду — не перебивать его
+    if any(h.check and h.check.startswith("pod_wait_") for h in hyps):
+        return
+    add(
+        hyps,
+        "Развёртывание не в норме: %s" % ", ".join(f["check"] for f in bad),
+        "; ".join((f["message"] or "")[:120] for f in bad),
+        "kubectl describe deploy <name>; kubectl get events -A --sort-by=.lastTimestamp",
+        "medium",
+        150,
+        supersedes=involved,
+    )
+
+
+def rule_pvc(rep, hyps):
+    if rep.level("k8s_pvc_usage") not in ("WARN", "FAIL"):
+        return
+    f = rep.find("k8s_pvc_usage")
+    add(
+        hyps,
+        "Том заполнен",
+        f["evidence"] or f["message"],
+        "освободить место или расширить PVC; на local-path это раздел узла, "
+        "а не квота тома",
+        "high" if f["level"] == "FAIL" else "medium",
+        165,
+        check="k8s_pvc_usage",
+        supersedes=("k8s_pvc_usage",),
     )
 
 
@@ -645,6 +841,12 @@ def analyze(rep):
     rule_http(rep, hyps)
     rule_backup(rep, hyps)
     rule_deploy(rep, hyps)
+    rule_etcd(rep, hyps)
+    rule_tls(rep, hyps)
+    rule_api(rep, hyps)
+    rule_host_network(rep, hyps)
+    rule_deploy_health(rep, hyps)
+    rule_pvc(rep, hyps)
     rule_all_good(rep, hyps)
 
     # гипотезы-корреляции перекрывают одиночные находки
@@ -662,6 +864,35 @@ def analyze(rep):
     hyps = [
         h for h in hyps if h.check is None or h.check not in covered or h.supersedes
     ]
+
+    # производные симптомы (события, условия деплоймента, evicted) не отдельные
+    # гипотезы, если уже есть точный диагноз по тому же поду
+    failed_pods = [
+        f["check"].split("_", 2)[2]
+        for f in rep.findings
+        if f["check"].startswith(("pod_wait_", "pod_oom_"))
+    ]
+    if failed_pods:
+        variants = set()
+        for p in failed_pods:
+            variants.add(p)
+            variants.add(p.replace(".", "/"))
+            # имя пода = <deployment>-<replicaset>-<pod>: контроллер ищем по префиксу
+            ns, _, pod = p.partition(".")
+            parts = pod.split("-")
+            if len(parts) > 2:
+                base = "-".join(parts[:-2])
+                variants.add(ns + "/" + base)
+                variants.add(ns + "." + base)
+        hyps = [
+            h
+            for h in hyps
+            if h.check not in ("k8s_events_by_reason", "k8s_evicted")
+            and not (
+                h.check in ("k8s_deploy_conditions", "k8s_kubelet_log")
+                and any(v in (h.evidence or "") for v in variants)
+            )
+        ]
 
     # дедупликация по близкому заголовку, оставляем более весомую
     seen = {}
@@ -760,6 +991,35 @@ def render(rep, hyps, path):
             a("- **Доказательство:** %s" % h.evidence)
         if h.next_step:
             a("- **Что делать:** `%s`" % h.next_step)
+        a("")
+
+    a("## Изменения с прошлого прогона")
+    a("")
+    diff_path = os.path.join(rep.path, "diff.tsv")
+    diff_rows = []
+    if os.path.exists(diff_path):
+        with open(diff_path, "r", encoding="utf-8", errors="replace") as _dh:
+            lines_d = _dh.read().splitlines()
+        for line in lines_d:
+            parts = line.split("\t")
+            if len(parts) >= 4:
+                diff_rows.append(parts)
+    if diff_rows:
+        base = rep.text("diff.base", "")
+        worse = [r for r in diff_rows if r[0] in ("!", "+")]
+        better = [r for r in diff_rows if r[0] in ("~", "-")]
+        if base:
+            a("База: `%s`" % base)
+            a("")
+        a("- стало хуже или новое: **%d**" % len(worse))
+        a("- стало лучше или ушло: **%d**" % len(better))
+        a("")
+        marks = {"+": "новое", "!": "хуже", "~": "лучше", "-": "больше не проверяется"}
+        for r in worse + better:
+            a("- %s: `%s` (%s → %s)" % (marks.get(r[0], r[0]), r[3], r[1], r[2]))
+        a("")
+    else:
+        a("Сравнения нет: это первый прогон в этом каталоге отчётов.")
         a("")
 
     a("## Отклонения по слоям")
