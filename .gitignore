@@ -5,3 +5,6 @@ __pycache__/
 tests/fixtures/*/report.md
 tests/fixtures/*/hypotheses.tsv
 .ruff_cache/
+
+# Локальная точка возврата: содержит адреса стендов и доступы
+HANDOFF.md
