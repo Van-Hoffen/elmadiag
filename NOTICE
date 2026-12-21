@@ -1,0 +1,16 @@
+elmadiag
+========
+
+Этот проект — производная работа от Van-Hoffen/elmadiag
+(https://github.com/Van-Hoffen/elmadiag), лицензия Apache License 2.0.
+
+Изменения относительно исходной версии:
+- сбор переработан в модульные секции (хост, docker, k8s core, k8s workloads,
+  ELMA, зависимости, бэкапы, HTTP, журналы) с уровнями OK/WARN/FAIL/SKIP;
+- добавлены проверки из официального elma365-docker.sh --diag;
+- namespace приложения определяется автоматически (helm list -A), а не хардкодится;
+- добавлен анализатор analyze/elmadiag_analyze.py (корреляции и ранжирование
+  гипотез);
+- добавлены тесты tests/run.sh на фикстурах.
+
+Исходный файл elmadiag.sh v1.0.0 сохранён в истории git (первый коммит).

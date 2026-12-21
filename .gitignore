@@ -1,0 +1,7 @@
+elmadiag-reports/
+*.tar.gz
+__pycache__/
+*.pyc
+tests/fixtures/*/report.md
+tests/fixtures/*/hypotheses.tsv
+.ruff_cache/

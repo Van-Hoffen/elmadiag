@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Офлайн-проверки elmadiag: синтаксис + анализ на фикстурах.
+# Запуск: ./tests/run.sh
+set -u
+cd "$(dirname "$0")/.." || exit 2
+
+fail=0
+note() { printf '%-40s %s\n' "$1" "$2"; }
+ok()   { note "$1" "ok"; }
+bad()  { note "$1" "FAIL: $2"; fail=$((fail + 1)); }
+
+# 1. синтаксис
+bash -n elmadiag.sh && ok "bash -n elmadiag.sh" || bad "bash -n" "синтаксис"
+python3 -m py_compile analyze/elmadiag_analyze.py && ok "py_compile" || bad "py_compile" "синтаксис"
+
+# 2. анализ фикстуры: давление памяти + общий эпизод рестартов
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/elmadiag-test.XXXXXX") || exit 2
+trap 'rm -rf "$tmp"' EXIT
+cp -a tests/fixtures/oom-pressure/. "$tmp/"
+rm -f "$tmp/report.md" "$tmp/hypotheses.tsv"
+
+if ./analyze/elmadiag_analyze.py --report-dir "$tmp" >/dev/null 2>&1; then
+  ok "анализатор отработал" "на фикстуре"
+else
+  bad "анализатор" "ненулевой код возврата"
+fi
+
+h1=$(sed -n '1p' "$tmp/hypotheses.tsv" | cut -f3)
+h2=$(sed -n '2p' "$tmp/hypotheses.tsv" | cut -f3)
+
+case "$h1" in
+  *"память"*|*"памяти"*) ok "гипотеза №1" "корневая причина — память" ;;
+  *) bad "гипотеза №1" "ожидалась память, получено: $h1" ;;
+esac
+
+case "$h2" in
+  *"общий эпизод"*) ok "гипотеза №2" "массовые рестарты распознаны" ;;
+  *) bad "гипотеза №2" "ожидался общий эпизод, получено: $h2" ;;
+esac
+
+# дубликаты: один под — одна гипотеза
+dups=$(cut -f3 "$tmp/hypotheses.tsv" | grep -c "rabbitmq" || true)
+[ "${dups:-0}" -le 1 ] && ok "дедупликация" "нет повторов по одному поду" \
+  || bad "дедупликация" "гипотез про один под: $dups"
+
+# отчёт: файл создан, без незаполненных подстановок
+if [ -s "$tmp/report.md" ]; then
+  ok "report.md" "создан"
+  grep -q '"None"\|=None\|None$' "$tmp/report.md" \
+    && bad "report.md" "в отчёт попали None" || ok "report.md" "без None"
+else
+  bad "report.md" "не создан"
+fi
+
+# 3. пустой отчёт не должен падать
+mkdir -p "$tmp/empty"
+printf 'OK\thost\tdisk_root\tВсё в норме\t\t\n' >"$tmp/empty/findings.tsv"
+if ./analyze/elmadiag_analyze.py --report-dir "$tmp/empty" >/dev/null 2>&1; then
+  ok "пустой отчёт" "не падает"
+else
+  bad "пустой отчёт" "падение на минимальных данных"
+fi
+
+printf '\n'
+if [ "$fail" -eq 0 ]; then
+  echo "Все проверки пройдены."
+  exit 0
+fi
+echo "Провалено проверок: $fail"
+exit 1

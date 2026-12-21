@@ -1,0 +1,5 @@
+FAIL	host	memory	Свободной памяти 8% (1300 МБ из 16000 МБ)	MemAvailable	ps aux --sort=-rss | head
+OK	host	disk_root	Место на корневом разделе в норме (60%)		
+FAIL	k8s-workloads	pod_oom_default.postgres-0	Под убит по памяти: default/postgres-0	lastState=OOMKilled restarts=7	kubectl -n default describe pod postgres-0
+FAIL	k8s-workloads	pod_wait_elma365-applets.audit-abc	Под не может запуститься: elma365-applets/audit-abc (CrashLoopBackOff)	restarts=4464 phase=Running	kubectl -n elma365-applets logs audit-abc --previous
+SKIP	deps	mongo	Не удалось получить serverStatus MongoDB (нужна аутентификация?)	unauthorized	

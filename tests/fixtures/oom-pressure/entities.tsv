@@ -1,0 +1,3 @@
+pod	default	postgres-0	Running	7		node=elma365-test reason=OOMKilled
+pod	elma365-applets	audit-abc	Running	4464		node=elma365-test reason=CrashLoopBackOff
+pod	elma365-gq4guz	deploy-dd9478f7b-977gg	Running	0		node=elma365-test reason=

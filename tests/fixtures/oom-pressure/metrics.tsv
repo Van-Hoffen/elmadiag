@@ -1,0 +1,10 @@
+host.hostname	elma365-test	hostname
+host.mem_available_pct	8	/proc/meminfo
+host.oom_events	3	dmesg
+host.disk_root_used_pct	60	df
+host.psi_memory_avg10	22.5	/proc/pressure/memory
+k8s.nodes_not_ready	0	kubectl get nodes
+k8s.pvc_pending	0	kubectl get pvc -A
+elma.app_namespace	elma365-gq4guz	helm list
+env.kube_ok	1	kubectl
+elmadiag.version	2.0.0	self
