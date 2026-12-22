@@ -2503,7 +2503,13 @@ render_report_bash() {
     echo "- Kubernetes: $([ "$KUBE_OK" -eq 1 ] && echo "доступен (\`$KUBECTL\`)" || echo "недоступен")"
     echo "- Namespace приложения: \`${APP_NS:-не определён}\`"
     echo "- Версия ELMA: \`${APP_NS:+$(mget elma.helm_chart)}\`"
-    echo "- Анализ: bash-правила$([ -n "$PYTHON_BIN" ] && echo "" || echo " (python3 не найден)")"
+    if [ "${NO_PYTHON:-0}" -eq 1 ]; then
+    echo "- Анализ: bash-правила (анализатор отключён флагом --no-python)"
+  elif [ -z "${PYTHON_BIN:-}" ]; then
+    echo "- Анализ: bash-правила (python3 не найден)"
+  else
+    echo "- Анализ: bash-правила (анализатор не запускался или упал)"
+  fi
     echo
     echo "## Итог"
     echo
@@ -2854,7 +2860,6 @@ main() {
   cross_rules
   compute_diff
   build_hypotheses
-  render_report_bash
   REPORT_MODE="bash"
 
   # python-анализ, если доступен
@@ -2867,12 +2872,23 @@ main() {
     fi
   elif [ "$NO_PYTHON" -eq 0 ]; then
     if [ -z "$PYTHON_BIN" ]; then
+      if [ "${NO_PYTHON:-0}" -eq 1 ]; then
+      log "${C_D}анализ: bash-правила (анализатор отключён --no-python)${C_0}"
+    elif [ -z "${PYTHON_BIN:-}" ]; then
       log "${C_D}анализ: bash-правила (python3 не найден)${C_0}"
+    else
+      log "${C_D}анализ: bash-правила (анализатор не запускался или упал)${C_0}"
+    fi
       log "${C_D}  для углублённого анализа: установите python3 и повторите --analyze $REPORT_DIR${C_0}"
     elif [ -z "$ANALYZER" ]; then
       log "${C_D}анализ: bash-правила (анализатор не найден)${C_0}"
       log "${C_D}  скачать: $0 --fetch-analyzer --analyze $REPORT_DIR${C_0}"
     fi
+  fi
+
+  # Один владелец текста отчёта: если анализатор отработал, отчёт написал он.
+  if [ "${REPORT_MODE:-bash}" != "python" ]; then
+    render_report_bash
   fi
 
   if [ "$NO_RAW" -eq 1 ]; then
