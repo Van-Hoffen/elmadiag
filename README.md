@@ -129,7 +129,7 @@ analyzer.log     журнал python-анализа
     --skip LIST         все разделы, кроме этих
     --thresholds FILE   свои пороги (key=value, ключи как в thresholds.tsv)
     --explain [CHECK]   что проверяет проверка и при каком пороге
--y, --yes  -q, --quiet  -v, --verbose
+-y, --yes  -q, --quiet  -v, --verbose  -h, --help  -V, --version
 ```
 
 Пороги проверок лежат в `thresholds.tsv` внутри отчёта: их видно в отчёте и

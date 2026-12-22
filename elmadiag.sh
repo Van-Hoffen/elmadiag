@@ -163,6 +163,7 @@ elmadiag.sh — диагностика инстанса ELMA365 On-Premises (rea
       --no-python         принудительно только bash-анализ
       --offline           запретить любые сетевые обращения
       --archive           упаковать отчёт в tar.gz
+  --diff [DIR]        сравнить с предыдущим отчётом
       --no-raw            не сохранять сырые данные (raw/) в отчёте
       --only LIST         собрать только указанные разделы, через запятую:
                           context,host,docker,k8s-core,k8s-workloads,applets,elma,deps,backup,http,logs
