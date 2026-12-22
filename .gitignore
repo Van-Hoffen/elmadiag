@@ -2,14 +2,15 @@ elmadiag-reports/
 *.tar.gz
 __pycache__/
 *.pyc
+.ruff_cache/
 tests/fixtures/*/report.md
 tests/fixtures/*/hypotheses.tsv
-.ruff_cache/
 
 # Локальная точка возврата: содержит адреса стендов и доступы
 HANDOFF.md
 
-# агентская обвязка: живёт локально, к инструменту не относится
+# Агентская обвязка и рабочие документы: живут локально, к инструменту не относятся
 .opencode/
 AGENTS.md
 opencode.jsonc
+docs/
