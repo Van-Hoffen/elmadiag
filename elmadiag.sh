@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.4.0"
+VERSION="2.5.0"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -111,6 +111,13 @@ SKIP_SECTIONS=""
 THRESHOLDS_FILE=""
 NO_RAW=0
 EXPLAIN=""
+INCIDENT=""
+INCIDENT_WINDOW=60
+SHARE=0
+JOURNAL_UNTIL=""
+LOG_SINCE_OPT=""
+DOCKER_SINCE="1h"
+DOCKER_UNTIL="0s"
 
 # слой правды: от имени кого запущены и что поэтому не видно
 PRIV_UID=""
@@ -148,7 +155,10 @@ elmadiag.sh — диагностика инстанса ELMA365 On-Premises (rea
   -o, --output-dir DIR    куда писать отчёты (по умолчанию ./elmadiag-reports)
       --report-dir DIR    каталог конкретного отчёта (без подкаталога с датой)
       --container NAME    имя контейнера ELMA365 (по умолчанию определяется)
-      --since SPEC        период журналов приложения (по умолчанию 2h)
+      --incident TS       время инцидента: все окна выравниваются вокруг него
+    --incident-window M половина окна вокруг инцидента, мин (60)
+    --share             собрать пакет для передачи (без raw/)
+    --since SPEC        период журналов приложения (по умолчанию 2h)
       --journal-since S   период системного журнала (по умолчанию "24 hours ago")
       --timeout SEC       общий бюджет времени, сек (по умолчанию 900)
       --cmd-timeout SEC   таймаут одной команды, сек (по умолчанию 30)
@@ -347,6 +357,9 @@ while [ $# -gt 0 ]; do
     --container)        ELMA_CONTAINER="${2:-}"; shift 2 ;;
     --since)            SINCE="${2:-}"; shift 2 ;;
     --journal-since)    JOURNAL_SINCE="${2:-}"; shift 2 ;;
+    --incident)         INCIDENT="${2:-}"; shift 2 ;;
+    --incident-window)  INCIDENT_WINDOW="${2:-60}"; shift 2 ;;
+    --share)            SHARE=1; NO_RAW=1; shift ;;
     --timeout)          TOTAL_TIMEOUT="${2:-}"; shift 2 ;;
     --cmd-timeout)      CMD_TIMEOUT="${2:-}"; shift 2 ;;
     --max-size-mb)      MAX_SIZE_MB="${2:-}"; shift 2 ;;
@@ -390,6 +403,26 @@ while [ $# -gt 0 ]; do
     *) err "неизвестный аргумент: $1"; usage >&2; exit 2 ;;
   esac
 done
+
+# окно наблюдения: по умолчанию «последние N часов», в режиме --incident —
+# вокруг названной точки, потому что о поломке обычно сообщают на следующий день
+if [ -n "$INCIDENT" ]; then
+  inc_ts=$(date -d "$INCIDENT" +%s 2>/dev/null) || inc_ts=""
+  case "${inc_ts:-}" in
+    ''|*[!0-9]*) die "не разобрать время инцидента: '$INCIDENT' (пример: --incident \"2026-12-04 14:05\")" ;;
+  esac
+  INC_FROM_TS=$(( inc_ts - INCIDENT_WINDOW * 60 ))
+  INC_TO_TS=$(( inc_ts + INCIDENT_WINDOW * 60 ))
+  JOURNAL_SINCE=$(date -d "@$INC_FROM_TS" '+%Y-%m-%d %H:%M:%S')
+  JOURNAL_UNTIL=$(date -d "@$INC_TO_TS" '+%Y-%m-%d %H:%M:%S')
+  DOCKER_SINCE="$INC_FROM_TS"
+  DOCKER_UNTIL="$INC_TO_TS"
+  LOG_SINCE_OPT="--since-time=$(date -u -d "@$INC_FROM_TS" '+%Y-%m-%dT%H:%M:%SZ')"
+else
+  LOG_SINCE_OPT="--since=$SINCE"
+fi
+JOURNAL_ARGS="--since \"$JOURNAL_SINCE\""
+[ -n "$JOURNAL_UNTIL" ] && JOURNAL_ARGS="$JOURNAL_ARGS --until \"$JOURNAL_UNTIL\""
 
 case "$TOTAL_TIMEOUT" in ''|*[!0-9]*) die "--timeout должен быть числом" ;; esac
 case "$CMD_TIMEOUT" in ''|*[!0-9]*) die "--cmd-timeout должен быть числом" ;; esac
@@ -646,6 +679,15 @@ s_context() {
       "Зависимости найдены: namespace $DEPS_NS" \
       "$DEPS_NS_SRC" ""
   fi
+
+  # Инцидент: все окна времени выравниваются вокруг указанной точки.
+  if [ -n "${INCIDENT:-}" ]; then
+    metric env.incident "$INCIDENT" "--incident"
+    finding INFO context context_incident \
+      "Окно наблюдения — вокруг инцидента $INCIDENT (±$INCIDENT_WINDOW мин)" \
+      "с $JOURNAL_SINCE по $JOURNAL_UNTIL" \
+      "если инцидент был раньше — увеличить --incident-window; если не было — запускать без --incident"
+  fi
 }
 
 s_host() {
@@ -774,7 +816,7 @@ s_host() {
     finding SKIP host oom "Журнал ядра недоступен: утверждать, что OOM не было, нельзя" "$(head -1 "$RAW_DIR/host_dmesg_probe.txt" 2>/dev/null)" "запустить от root или разрешить dmesg (kernel.dmesg_restrict=0)"
   fi
 
-  caps host_journal_err 25 "journalctl -k -p err --since \"$JOURNAL_SINCE\" --no-pager 2>/dev/null | tail -60"
+  caps host_journal_err 25 "journalctl -k -p err $JOURNAL_ARGS --no-pager 2>/dev/null | tail -60"
   caps host_psi 10 'cat /proc/pressure/memory /proc/pressure/io /proc/pressure/cpu 2>/dev/null'
   local psi_mem
   psi_mem=$(awk '/^some/{match($0,/avg10=([0-9.]+)/,a); if(a[1]!="")print a[1]}' "$RAW_DIR/host_psi.txt" 2>/dev/null | head -1)
@@ -925,9 +967,9 @@ s_docker() {
   caps docker_df 25 'docker system df -v 2>&1 | head -60'
   caps docker_networks 15 'docker network ls 2>&1'
   caps docker_images_dangling 20 'docker images -f dangling=true --format "{{.ID}} {{.Repository}}:{{.Tag}} {{.Size}}" 2>&1 | head -30'
-  caps docker_events 20 "docker events --since 1h --until 0s --filter type=container --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' 2>&1 | tail -40"
+  caps docker_events 20 "docker events --since $DOCKER_SINCE --until $DOCKER_UNTIL --filter type=container --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' 2>&1 | tail -40"
   if [ -n "${ELMA_CONTAINER:-}" ] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$ELMA_CONTAINER"; then
-    caps docker_events_inner 20 "docker exec $ELMA_CONTAINER docker events --since 1h --until 0s --filter type=container --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' 2>&1 | tail -40"
+    caps docker_events_inner 20 "docker exec $ELMA_CONTAINER docker events --since $DOCKER_SINCE --until $DOCKER_UNTIL --filter type=container --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' 2>&1 | tail -40"
   fi
 
   # --- демон ---
@@ -1160,7 +1202,7 @@ s_k8s_core() {
   kcaps k8s_system_pods 30 "get pods -n kube-system -o wide"
   kcaps k8s_system_restarts 30 "get pods -n kube-system -o jsonpath='{range .items[*]}{.metadata.name}{\"\\t\"}{.status.phase}{\"\\t\"}{.status.containerStatuses[*].restartCount}{\"\\n\"}{end}'"
   kcaps k8s_coredns_cm 20 "get cm -n kube-system coredns -o yaml"
-  kcaps k8s_coredns_logs 25 "logs -n kube-system -l k8s-app=kube-dns --tail=100 --since=1h"
+  kcaps k8s_coredns_logs 25 "logs -n kube-system -l k8s-app=kube-dns --tail=100 $LOG_SINCE_OPT"
 
   # --- PKI кластера ---
   # На Standard KinD kubeadm и /etc/kubernetes/pki есть только в node-контейнере,
@@ -1213,7 +1255,7 @@ s_k8s_core() {
 
   # --- kubelet ---
   if [ -n "$pki_exec" ]; then
-    caps k8s_kubelet_log 30 "$pki_exec journalctl -u kubelet --since '$JOURNAL_SINCE' --no-pager 2>&1 | grep -iE 'error|failed|unhealthy' | tail -40"
+    caps k8s_kubelet_log 30 "$pki_exec journalctl -u kubelet $JOURNAL_ARGS --no-pager 2>&1 | grep -iE 'error|failed|unhealthy' | tail -40"
     local kl kl_n
     kl=$(head -2 "$RAW_DIR/k8s_kubelet_log.txt" 2>/dev/null | tr '\n' ' ')
     kl_n=$(awk 'END{print NR+0}' "$RAW_DIR/k8s_kubelet_log.txt" 2>/dev/null)
@@ -1713,7 +1755,7 @@ s_elma() {
 
   # ошибки в логах приложения
   caps elma_errors 40 \
-    "$KUBECTL -n $APP_NS logs -l tier=elma365 --since=$SINCE --tail=200 --all-containers 2>&1 | grep -iE 'fatal|panic|error|exception|traceback' | tail -80"
+    "$KUBECTL -n $APP_NS logs -l tier=elma365 $LOG_SINCE_OPT --tail=200 --all-containers 2>&1 | grep -iE 'fatal|panic|error|exception|traceback' | tail -80"
   local err_n
   err_n=$(awk 'END{print NR+0}' "$RAW_DIR/elma_errors.txt" 2>/dev/null)
   metric elma.error_lines "$err_n" "kubectl logs"
@@ -2830,6 +2872,26 @@ main() {
     finding INFO system no_raw "Сырые данные удалены по --no-raw: $rn файлов, ${raw_mb:-0} МБ" "--no-raw" ""
     rm -rf "$RAW_DIR"
     build_hypotheses
+  fi
+
+  # --share: пакет для передачи вендору или заказчику, без сырых данных
+  if [ "$SHARE" -eq 1 ]; then
+    share_tar="$(dirname "$REPORT_DIR")/$(basename "$REPORT_DIR")-share.tar.gz"
+    share_files=""
+    for f in report.md findings.tsv metrics.tsv hypotheses.tsv thresholds.tsv diff.tsv; do
+      [ -s "$REPORT_DIR/$f" ] && share_files="$share_files $f"
+    done
+    if [ -n "$share_files" ]; then
+      # shellcheck disable=SC2086
+      if tar -czf "$share_tar" -C "$REPORT_DIR" $share_files; then
+        finding INFO system share \
+          "Пакет для передачи готов: $(basename "$share_tar")" \
+          "файлы:$share_files; raw/ не входит" \
+          "проверить перед отправкой: имена сервисов и хостов остаются в отчёте"
+      else
+        finding WARN system share "Не удалось собрать пакет для передачи" "$share_tar" "проверить права на каталог отчётов"
+      fi
+    fi
   fi
 
   [ "$ARCHIVE" -eq 1 ] && tar -czf "$REPORT_DIR.tar.gz" -C "$(dirname "$REPORT_DIR")" "$(basename "$REPORT_DIR")" 2>/dev/null \

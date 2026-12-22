@@ -114,6 +114,67 @@ else
   bad "маскирование" "функция redact_stream не найдена"
 fi
 
+# 6. волны 2–3: правила, которые раньше проверялись только руками
+make_case() { # dir level section check message [metrics...]
+  local d="$1"; shift
+  mkdir -p "$d/raw"
+  printf '%s\t%s\t%s\t%s\t\t\n' "$1" "$2" "$3" "$4" >"$d/findings.tsv"
+  : >"$d/metrics.tsv"
+  shift 4
+  local kv
+  for kv in "$@"; do printf '%s\t%s\tтест\n' "${kv%%:*}" "${kv##*:}" >>"$d/metrics.tsv"; done
+  : >"$d/entities.tsv"
+}
+
+expect_top() { # описание dir подстрока
+  local desc="$1" d="$2" want="$3" t n
+  if ! ./analyze/elmadiag_analyze.py --report-dir "$d" >/dev/null 2>&1; then
+    bad "$desc" "анализатор упал"; return
+  fi
+  t=$(sed -n '1p' "$d/hypotheses.tsv" | cut -f3)
+  n=$(awk 'END{print NR+0}' "$d/hypotheses.tsv")
+  if [ "${n:-0}" -eq 0 ]; then bad "$desc" "ни одной гипотезы"; return; fi
+  case "$t" in
+    *"$want"*) ok "$desc" "в топе: $t" ;;
+    *) bad "$desc" "ожидалось «$want», получено: $t" ;;
+  esac
+}
+
+tmp3=$(mktemp -d "${TMPDIR:-/tmp}/elmadiag-w23.XXXXXX") || exit 2
+trap 'rm -rf "$tmp" "$tmp2" "$tmp3"' EXIT
+
+make_case "$tmp3/etcd" FAIL deps etcd_db_size "База etcd 1900 МБ (93% лимита)" k8s.etcd_db_pct:93
+expect_top "etcd: переполнение" "$tmp3/etcd" "etcd"
+
+make_case "$tmp3/tls" FAIL http http_tls "Сертификат истекает через 3 дн" http.tls_days_left:3
+expect_top "TLS: истекает" "$tmp3/tls" "TLS"
+
+make_case "$tmp3/jwt" FAIL elma jwt_certs "JWT-сертификаты истекают" k8s.jwt_days_left:5
+expect_top "JWT: истекает" "$tmp3/jwt" "JWT"
+
+make_case "$tmp3/pvc" FAIL k8s-workloads k8s_pvc_usage "Том data-postgres-0 заполнен на 96%"
+expect_top "PVC: том заполнен" "$tmp3/pvc" "Том"
+
+# события-отказы без точного диагноза по поду — не должны молчать
+make_case "$tmp3/ev" WARN k8s-workloads k8s_events_by_reason "Есть события-отказы: BackOff×7" \
+  k8s.events_failure:7
+if ./analyze/elmadiag_analyze.py --report-dir "$tmp3/ev" >/dev/null 2>&1 \
+   && [ -s "$tmp3/ev/hypotheses.tsv" ]; then
+  ok "события по reason" "гипотеза построена"
+else
+  bad "события по reason" "гипотеза не построена"
+fi
+
+# diff-строки не должны попадать в причины
+make_case "$tmp3/diffonly" WARN system diff_summary "С прошлого прогона стало хуже: 2"
+printf 'OK\tsystem\tdiff_base\tсравнение с прошлым отчётом\t\t\n' >>"$tmp3/diffonly/findings.tsv"
+./analyze/elmadiag_analyze.py --report-dir "$tmp3/diffonly" >/dev/null 2>&1
+if grep -q 'С прошлого прогона' "$tmp3/diffonly/hypotheses.tsv" 2>/dev/null; then
+  bad "diff не в гипотезах" "служебная строка попала в причины"
+else
+  ok "diff не в гипотезах" "служебная строка отфильтрована"
+fi
+
 printf '\n'
 if [ "$fail" -eq 0 ]; then
   echo "Все проверки пройдены."

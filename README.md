@@ -111,6 +111,9 @@ analyzer.log     журнал python-анализа
     --container NAME    имя контейнера ELMA365
     --since SPEC        период журналов приложения (2h)
     --journal-since S   период системного журнала ("24 hours ago")
+    --incident TS       время инцидента: окна выравниваются вокруг него
+    --incident-window M половина окна вокруг инцидента, мин (60)
+    --share             пакет для вендора: отчёт и TSV, без raw/
     --timeout SEC       общий бюджет (900)
     --cmd-timeout SEC   таймаут одной команды (30)
     --max-size-mb N     лимит сырых данных (50)
@@ -169,5 +172,12 @@ analyzer.log     журнал python-анализа
 
 Структура: `elmadiag.sh` (сбор + bash-вывод), `analyze/elmadiag_analyze.py`
 (корреляции и ранжирование гипотез), `tests/` (фикстуры с известными дефектами).
+
+Передать отчёт наружу: `--share` собирает `report.md`, `findings.tsv`,
+`metrics.tsv`, `hypotheses.tsv`, `thresholds.tsv` в архив без `raw/`.
+
+Разобрать вчерашний инцидент: `--incident "2026-12-04 14:05"` выравнивает
+все окна (journalctl, docker events, логи подов) вокруг указанной минуты
+вместо «последних двух часов».
 
 Лицензия: см. `LICENSE`, изменения относительно upstream — в `NOTICE`.
