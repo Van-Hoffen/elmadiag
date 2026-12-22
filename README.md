@@ -169,6 +169,6 @@ analyzer.log     журнал python-анализа
 
 Структура: `elmadiag.sh` (сбор + bash-вывод), `analyze/elmadiag_analyze.py`
 (корреляции), `tests/` (фикстуры с известными дефектами), `docs/`
-(решения, статус, гайды), `.opencode/` (агенты и навыки проекта).
+(статус, план, решения, разбор отказов ELMA365).
 
-Лицензия: см. `LICENSE`. Сторонние навыки: `.opencode/skills/THIRD_PARTY_NOTICES.md`.
+Лицензия: см. `LICENSE`, изменения относительно upstream — в `NOTICE`.
