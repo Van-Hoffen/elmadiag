@@ -8,3 +8,8 @@ tests/fixtures/*/hypotheses.tsv
 
 # Локальная точка возврата: содержит адреса стендов и доступы
 HANDOFF.md
+
+# агентская обвязка: живёт локально, к инструменту не относится
+.opencode/
+AGENTS.md
+opencode.jsonc
