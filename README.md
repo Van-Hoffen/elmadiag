@@ -41,6 +41,7 @@ sudo ./elmadiag.sh
 | 7. Бэкапы | четыре источника каталогов + MinIO `maintenance/` + возраст инстанса |
 | 8. HTTP | ответ приложения по IP/Host, DNS, `/pub/v1`, срок TLS-сертификата |
 | 9. Журналы | `logs --previous` для проблемных подов, с откатом на текущий контейнер, если предыдущий журнал вытеснен |
+| Дополнительно | имя хоста, политика journald, swap (только вместе с симптомом), JWT-сертификаты, состав базовых сервисов, top-5 коллекций MongoDB |
 
 ## Два режима анализа
 
@@ -122,6 +123,12 @@ analyzer.log     журнал python-анализа
     --no-python         только bash
     --offline           не обращаться в интернет (запрещает скачивание анализатора)
     --archive           упаковать в tar.gz
+    --no-raw            не сохранять сырые данные (остаётся только сводка)
+    --only LIST         только эти разделы (context,host,docker,k8s-core,
+                        k8s-workloads,applets,elma,deps,backup,http,logs)
+    --skip LIST         все разделы, кроме этих
+    --thresholds FILE   свои пороги (key=value, ключи как в thresholds.tsv)
+    --explain [CHECK]   что проверяет проверка и при каком пороге
 -y, --yes  -q, --quiet  -v, --verbose
 ```
 

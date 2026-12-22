@@ -21,7 +21,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 
 # Порядок слоёв: чем ниже слой, тем важнее его отказ как причина.
 LAYER_WEIGHT = {
@@ -727,6 +727,38 @@ def rule_tls(rep, hyps):
         )
 
 
+def rule_jwt(rep, hyps):
+    f = rep.find("jwt_certs")
+    if not f:
+        return
+    days = rep.num("k8s.jwt_days_left")
+    if f["level"] == "FAIL" or (
+        days is not None and 0 <= days < rep.thv("pki_crit_days")
+    ):
+        add(
+            hyps,
+            "JWT-сертификаты истекают через %d дн — пользователей начнёт разлогинивать"
+            % int(days or 0),
+            f["evidence"],
+            "перевыпустить auth-jwt/vahter-jwt до истечения: после истечения потребуется повторный вход",
+            "high",
+            228,
+            check="jwt_certs",
+            supersedes=("jwt_certs",),
+        )
+    elif days is not None and days < rep.thv("pki_warn_days"):
+        add(
+            hyps,
+            "JWT-сертификаты истекают через %d дн" % int(days),
+            f["evidence"],
+            "запланировать перевыпуск заранее",
+            "medium",
+            110,
+            check="jwt_certs",
+            supersedes=("jwt_certs",),
+        )
+
+
 def rule_api(rep, hyps):
     if rep.level("http_api") != "FAIL":
         return
@@ -843,6 +875,7 @@ def analyze(rep):
     rule_deploy(rep, hyps)
     rule_etcd(rep, hyps)
     rule_tls(rep, hyps)
+    rule_jwt(rep, hyps)
     rule_api(rep, hyps)
     rule_host_network(rep, hyps)
     rule_deploy_health(rep, hyps)
@@ -1104,11 +1137,17 @@ def render(rep, hyps, path):
 
     a("---")
     a("")
-    a(
-        "Отчёт сформирован `elmadiag_analyze.py` %s. Сырые данные — в каталоге `raw/`, "
-        "они могут содержать чувствительную информацию и не предназначены для "
-        "передачи наружу без просмотра." % VERSION
-    )
+    if os.environ.get("ELMADIAG_NO_RAW") == "1":
+        a(
+            "Отчёт сформирован `elmadiag_analyze.py` %s. Сырые данные удалены "
+            "по `--no-raw`: в каталоге нет `raw/`." % VERSION
+        )
+    else:
+        a(
+            "Отчёт сформирован `elmadiag_analyze.py` %s. Сырые данные — в каталоге "
+            "`raw/`, они могут содержать чувствительную информацию и не "
+            "предназначены для передачи наружу без просмотра." % VERSION
+        )
 
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")

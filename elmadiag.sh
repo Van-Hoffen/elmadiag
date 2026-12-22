@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.3.0"
+VERSION="2.4.0"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -106,6 +106,11 @@ PYTHON_BIN=""
 ELMA_HOST=""
 DIFF_BASE=""
 DIFF=0
+ONLY=""
+SKIP_SECTIONS=""
+THRESHOLDS_FILE=""
+NO_RAW=0
+EXPLAIN=""
 
 # слой правды: от имени кого запущены и что поэтому не видно
 PRIV_UID=""
@@ -158,6 +163,12 @@ elmadiag.sh — диагностика инстанса ELMA365 On-Premises (rea
       --no-python         принудительно только bash-анализ
       --offline           запретить любые сетевые обращения
       --archive           упаковать отчёт в tar.gz
+      --no-raw            не сохранять сырые данные (raw/) в отчёте
+      --only LIST         собрать только указанные разделы, через запятую:
+                          context,host,docker,k8s-core,k8s-workloads,applets,elma,deps,backup,http,logs
+      --skip LIST         исключить разделы из сбора (тот же список)
+      --thresholds FILE   переопределить пороги: строки key=value (см. thresholds.tsv)
+      --explain [CHECK]   показать, что проверяет каждая проверка и при каком пороге
   -y, --yes               не задавать вопросов
   -q, --quiet             меньше вывода
   -v, --verbose           больше вывода
@@ -357,6 +368,16 @@ while [ $# -gt 0 ]; do
         shift
       fi ;;
     --fetch-analyzer)   FETCH_ANALYZER=1; shift ;;
+    --no-raw)           NO_RAW=1; shift ;;
+    --only)             ONLY="${2:-}"; shift 2 ;;
+    --skip)             SKIP_SECTIONS="${2:-}"; shift 2 ;;
+    --thresholds)       THRESHOLDS_FILE="${2:-}"; shift 2 ;;
+    --explain)
+      if [ $# -ge 2 ] && [ "${2#-}" = "$2" ]; then
+        EXPLAIN="$2"; shift 2
+      else
+        EXPLAIN="all"; shift
+      fi ;;
     --no-python)        NO_PYTHON=1; shift ;;
     --offline)          OFFLINE=1; shift ;;
     --archive)          ARCHIVE=1; shift ;;
@@ -569,6 +590,16 @@ s_context() {
 
   local h; h=$(kout "hostname" 2>/dev/null || hostname 2>/dev/null)
   metric host.hostname "$h" "hostname"
+
+  case "$h" in
+    "") : ;;
+    *[A-Z]*|*" "*|*_*)
+      finding WARN context host_hostname_case \
+        "Имя хоста непригодно для Kubernetes: $h" \
+        "заглавные буквы, пробелы и подчёркивания в hostname ломают установку (Waiting for disk provisioner)" \
+        "переименовать в нижний регистр [a-z0-9-]" ;;
+    *) finding OK context host_hostname_case "Имя хоста корректно: $h" "$h" "" ;;
+  esac
 
   if [ -f /opt/elma365-setup/config-elma365.txt ]; then
     # только имена параметров, без значений — там пароли
@@ -837,6 +868,47 @@ s_host() {
       finding WARN host systemd_failed "Есть упавшие systemd-юниты: $failed_units" "systemctl --failed" "systemctl status <unit>; journalctl -u <unit> -n 100"
     fi
   fi
+
+  # --- политика journald: переживёт ли журнал инцидент ---
+  if [ -f /etc/systemd/journald.conf ]; then
+    caps host_journald_conf 10 "grep -vE '^[[:space:]]*(#|$)' /etc/systemd/journald.conf"
+    local j_use j_rate j_storage
+    j_use=$(awk -F= '/^SystemMaxUse=/{gsub(/[" ]/,"",$2); print $2}' "$RAW_DIR/host_journald_conf.txt" 2>/dev/null | tail -1)
+    j_rate=$(awk -F= '/^RateLimitBurst=/{gsub(/[" ]/,"",$2); print $2}' "$RAW_DIR/host_journald_conf.txt" 2>/dev/null | tail -1)
+    j_storage=$(awk -F= '/^Storage=/{gsub(/[" ]/,"",$2); print $2}' "$RAW_DIR/host_journald_conf.txt" 2>/dev/null | tail -1)
+    metric host.journald_system_max_use "${j_use:-default}" "journald.conf"
+    if [ "${j_storage:-}" = "volatile" ]; then
+      finding WARN host host_journald "journald хранит журналы только в памяти (Storage=volatile)" "Storage=volatile" "журнал не переживёт перезагрузку — разбирать инцидент будет не по чему"
+    elif [ -z "${j_use:-}" ] && [ -z "${j_rate:-}" ]; then
+      finding INFO host host_journald "Политика journald на значениях по умолчанию (10% ФС, 10000 сообщений / 30 с)" "SystemMaxUse и RateLimit* не заданы" "ограничить явно, если нужна длинная история: SystemMaxUse=4G"
+    elif [ -n "${j_use:-}" ]; then
+      case "$j_use" in
+        *K|*k) j_mb=$(printf '%s' "$j_use" | tr -dc '0-9'); j_mb=$(( ${j_mb:-0} / 1024 )) ;;
+        *M|*m) j_mb=$(printf '%s' "$j_use" | tr -dc '0-9') ;;
+        *G|*g) j_mb=$(( $(printf '%s' "$j_use" | tr -dc '0-9') * 1024 )) ;;
+        *)     j_mb=0 ;;
+      esac
+      if [ "${j_mb:-0}" -lt 512 ]; then
+        finding WARN host host_journald "Журнал journald ограничен ${j_use} — история инцидента может не сохраниться" "SystemMaxUse=$j_use" "поднять до 4G или включить внешнюю отправку журналов"
+      else
+        finding OK host host_journald "Журнал journald ограничен ${j_use}" "SystemMaxUse=$j_use" ""
+      fi
+    fi
+  fi
+
+  # --- swap: только в паре с симптомом, иначе это вечный шум ---
+  local swap_kb oom_n evict_n
+  swap_kb=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null)
+  oom_n=$(grep -c . "$RAW_DIR/host_dmesg_oom.txt" 2>/dev/null || true)
+  evict_n=$(awk -F'\t' '$1=="entity" && $4=="pod" && $8 ~ /OOM|Evicted/ {n++} END{print n+0}' "$ENTITIES" 2>/dev/null)
+  if [ -n "${swap_kb:-}" ]; then
+    metric host.swap_kb "$swap_kb" "/proc/meminfo"
+    if [ "${swap_kb:-0}" -gt 0 ] && { [ "${oom_n:-0}" -gt 0 ] || [ "${evict_n:-0}" -gt 0 ]; }; then
+      finding WARN host host_swap "Swap включён ($((swap_kb / 1024)) МБ) при признаках нехватки памяти" "swap + OOM/eviction" "для Kubernetes и MongoDB swap отключают: swapoff -a"
+    elif [ "${swap_kb:-0}" -gt 0 ]; then
+      finding INFO host host_swap "Swap включён ($((swap_kb / 1024)) МБ), признаков нехватки памяти нет" "swap на K8s не рекомендуется, но симптомов пока нет" ""
+    fi
+  fi
 }
 
 s_docker() {
@@ -853,6 +925,9 @@ s_docker() {
   caps docker_networks 15 'docker network ls 2>&1'
   caps docker_images_dangling 20 'docker images -f dangling=true --format "{{.ID}} {{.Repository}}:{{.Tag}} {{.Size}}" 2>&1 | head -30'
   caps docker_events 20 "docker events --since 1h --until 0s --filter type=container --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' 2>&1 | tail -40"
+  if [ -n "${ELMA_CONTAINER:-}" ] && docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$ELMA_CONTAINER"; then
+    caps docker_events_inner 20 "docker exec $ELMA_CONTAINER docker events --since 1h --until 0s --filter type=container --format '{{.Time}} {{.Action}} {{.Actor.Attributes.name}}' 2>&1 | tail -40"
+  fi
 
   # --- демон ---
   local dver ddriver info_rc
@@ -921,6 +996,23 @@ s_docker() {
       "docker image prune — только по решению владельца стенда"
   else
     finding OK docker docker_space "Docker занимает ${dsize:-?}, незанятых образов ${dangling_n:-0}" "" ""
+  fi
+
+  # --- события внутреннего демона: рестарты подов KinD ---
+  if [ -f "$RAW_DIR/docker_events_inner.txt" ]; then
+    local ei_die ei_kill ei_restart
+    ei_die=$(awk '$2=="die"{n++} END{print n+0}' "$RAW_DIR/docker_events_inner.txt" 2>/dev/null)
+    ei_kill=$(awk '$2=="kill"{n++} END{print n+0}' "$RAW_DIR/docker_events_inner.txt" 2>/dev/null)
+    ei_restart=$(awk '$2=="restart"{n++} END{print n+0}' "$RAW_DIR/docker_events_inner.txt" 2>/dev/null)
+    metric docker.inner_die_1h "${ei_die:-0}" "docker events (внутренний демон)"
+    if [ $(( ${ei_die:-0} + ${ei_kill:-0} )) -ge 3 ]; then
+      finding WARN docker docker_events_inner \
+        "Внутренний Docker за час: остановок ${ei_die:-0}, kill ${ei_kill:-0}, рестартов ${ei_restart:-0}" \
+        "$(grep -E ' (die|kill|restart)( |$)' "$RAW_DIR/docker_events_inner.txt" 2>/dev/null | tail -3 | tr '\n' ';')" \
+        "сопоставить время с рестартами подов: kubectl get events -A"
+    else
+      finding OK docker docker_events_inner "Внутренний Docker за час: остановок ${ei_die:-0}, рестартов ${ei_restart:-0} — в пределах нормы" "docker events (внутренний демон)" ""
+    fi
   fi
 
   # контейнер ELMA
@@ -1439,6 +1531,11 @@ s_applets() {
   fi
 }
 
+# Дней до истечения сертификата по строке "notAfter=..."; пусто, если разобрать не удалось
+days_until_enddate() {
+  awk -v e="$1" 'BEGIN{sub(/^notAfter=/,"",e); split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",m," "); n=split(e,a," "); if(n<4){exit} for(i=1;i<=12;i++) if(m[i]==a[1]) mo=i; if(!mo){exit} k=split(a[3],t,":"); if(k<2){exit} if(k<3)t[3]=0; ts=mktime(a[4]" "mo" "a[2]" "t[1]" "t[2]" "t[3]); if(ts<=0){exit} printf "%d", (ts-systime())/86400}'
+}
+
 s_elma() {
   section "5. Приложение ELMA365"
   s_k8s_supported || return 0
@@ -1563,6 +1660,54 @@ s_elma() {
     fi
   else
     finding SKIP elma elma_versions_consistent "Не удалось сравнить версии образа и чарта" "image=${img_tag:-?} chart=${chart_ver:-?}" ""
+  fi
+
+  # --- JWT-сертификаты платформы ---
+  local jwt_name jwt_end jwt_days jwt_min="" jwt_min_name="" jwt_checked=0
+  for jwt_name in auth-jwt vahter-jwt; do
+    jwt_end=$(kout "$KUBECTL -n $APP_NS get secret $jwt_name -o jsonpath='{.data.tls\.crt}'" 2>/dev/null \
+              | base64 -d 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null)
+    [ -z "${jwt_end:-}" ] && continue
+    jwt_days=$(days_until_enddate "$jwt_end")
+    [ -z "${jwt_days:-}" ] && continue
+    jwt_checked=$((jwt_checked + 1))
+    if [ -z "${jwt_min:-}" ] || [ "$jwt_days" -lt "$jwt_min" ]; then
+      jwt_min=$jwt_days; jwt_min_name=$jwt_name
+    fi
+  done
+  if [ "$jwt_checked" -gt 0 ]; then
+    metric k8s.jwt_days_left "$jwt_min" "secret $jwt_min_name"
+    if [ "$jwt_min" -lt "$TH_PKI_CRIT_DAYS" ]; then
+      finding FAIL elma jwt_certs "JWT-сертификат $jwt_min_name истекает через $jwt_min дн — пользователей начнёт разлогинивать" "$jwt_min_name: $jwt_end" "перевыпустить сертификат до истечения; ротация выполняется вручную"
+    elif [ "$jwt_min" -lt "$TH_PKI_WARN_DAYS" ]; then
+      finding WARN elma jwt_certs "JWT-сертификат $jwt_min_name истекает через $jwt_min дн" "$jwt_min_name: $jwt_end" "запланировать перевыпуск"
+    else
+      finding OK elma jwt_certs "JWT-сертификаты в порядке: ближайший $jwt_min_name через $jwt_min дн" "$jwt_checked шт." ""
+    fi
+  else
+    finding SKIP elma jwt_certs "JWT-сертификаты не найдены в namespace" "$APP_NS" ""
+  fi
+
+  # --- лицензия ---
+  finding SKIP elma license_status \
+    "Срок лицензии не проверяется: в окружении нет данных для этого" \
+    "ни в env пода, ни в API нет признака лицензии" \
+    "если лицензия истекла — компания замораживается; после смены строки подключения к БД даётся 7 дней на реактивацию"
+
+  # --- базовые сервисы платформы ---
+  local core_missing="" core_n=0
+  for core_svc in auth main front deploy diskjockey babysitter event-bus; do
+    if kout "$KUBECTL -n $APP_NS get deploy $core_svc -o name" >/dev/null 2>&1; then
+      core_n=$((core_n + 1))
+    else
+      core_missing="$core_missing $core_svc"
+    fi
+  done
+  metric elma.core_services "$core_n" "deploy в $APP_NS"
+  if [ -n "${core_missing:-}" ]; then
+    finding INFO elma elma_core_services "Базовые сервисы платформы отсутствуют:$core_missing" "проверено: auth, main, front, deploy, diskjockey, babysitter, event-bus" "на части поставок набор отличается — это информационно, не отказ"
+  else
+    finding OK elma elma_core_services "Все базовые сервисы платформы на месте ($core_n)" "" ""
   fi
 
   # ошибки в логах приложения
@@ -1742,6 +1887,17 @@ s_deps() {
       svc_verdict deps deps_mongo mongo_ \
         "MongoDB жив: соединения ${mconn:-?}/${msum:-?}, uptime ${muptime:-?} с" \
         "kubectl -n $DEPS_NS exec $MG_POD -- mongosh --eval 'db.serverStatus()'"
+
+      # топ коллекций по размеру: имена и байты, без содержимого документов
+      local mjs
+      mjs='var o=[];db.getMongo().getDBNames().forEach(function(d){if(d=="admin"||d=="config"||d=="local")return;var x=db.getSiblingDB(d);x.getCollectionNames().forEach(function(c){var s=x.getCollection(c).stats().size;if(s>0)o.push([d+"."+c,s])})});o.sort(function(a,b){return b[1]-a[1]});print(JSON.stringify(o.slice(0,5)))'
+      caps dep_mongo_collections 30 "printf '%s' '$mjs' | $KUBECTL -n $DEPS_NS exec -i $MG_POD -- sh -c 'mongosh -u \"\$MONGODB_ROOT_USER\" -p \"\$(cat \"\$MONGODB_ROOT_PASSWORD_FILE\")\" --authenticationDatabase admin --quiet --eval \"\$(cat)\"'"
+      if grep -q '\[' "$RAW_DIR/dep_mongo_collections.txt" 2>/dev/null; then
+        local mtop
+        mtop=$(tr -d '[]" \n' < "$RAW_DIR/dep_mongo_collections.txt" | tr ',' '\n' \
+               | awk 'NF{n++; if(n%2==1){nm=$0} else {printf "%s%s=%.1fМБ", (n>2?", ":""), nm, $0/1048576}}')
+        [ -n "${mtop:-}" ] && finding INFO deps mongo_collections "Крупнейшие коллекции: $mtop" "db.getCollectionNames() + stats().size" ""
+      fi
     fi
   else
     finding SKIP deps deps_mongo "MongoDB не найден: проверять нечего" "namespace $DEPS_NS" ""
@@ -2375,7 +2531,11 @@ render_report_bash() {
     echo "- \`metrics.tsv\` — числовые метрики"
     echo "- \`entities.tsv\` — поды и объекты"
     echo "- \`hypotheses.tsv\` — гипотезы"
-    echo "- \`raw/\` — сырые выводы (чувствительные)"
+    if [ "${NO_RAW:-0}" -eq 1 ]; then
+      echo "- \`raw/\` — удалены по \`--no-raw\`"
+    else
+      echo "- \`raw/\` — сырые выводы (чувствительные)"
+    fi
   } >"$out"
 }
 
@@ -2389,7 +2549,7 @@ analyze_dir() {
   FINDINGS="$dir/findings.tsv"
   REPORT="$dir"
   if [ -n "$py" ] && [ -f "$py" ]; then
-    if "$py" "$py" --report-dir "$dir" 2>&1; then
+    if ELMADIAG_NO_RAW="${NO_RAW:-0}" "$py" "$py" --report-dir "$dir" 2>&1; then
       return 0
     fi
     warnmsg "анализатор завершился с ошибкой, остаётся bash-режим"
@@ -2498,6 +2658,96 @@ resolve_node_container() {
   return 0
 }
 
+want_section() {
+  local id="$1"
+  if [ -n "${ONLY:-}" ]; then
+    case ",$ONLY," in *",$id,"*) : ;; *) return 1 ;; esac
+  fi
+  if [ -n "${SKIP_SECTIONS:-}" ]; then
+    case ",$SKIP_SECTIONS," in *",$id,"*) return 1 ;; esac
+  fi
+  return 0
+}
+
+load_thresholds() {
+  local f="$1" key val var
+  [ -f "$f" ] || die "файл порогов не найден: $f"
+  while IFS= read -r line; do
+    case "$line" in ''|'#'*) continue ;; esac
+    key=$(printf '%s' "$line" | sed -n 's/^[[:space:]]*\([a-z_][a-z0-9_]*\)[[:space:]]*[=:][[:space:]]*\([0-9.]*\).*/\1/p')
+    val=$(printf '%s' "$line" | sed -n 's/^[[:space:]]*[a-z_][a-z0-9_]*[[:space:]]*[=:][[:space:]]*\([0-9.]*\).*/\1/p')
+    [ -n "$key" ] && [ -n "$val" ] || continue
+    var="TH_$(printf '%s' "$key" | tr 'a-z' 'A-Z')"
+    # только известные пороги: неизвестный ключ игнорируется, а не создаёт переменную
+    if eval "[ -n \"\${$var+x}\" ]"; then
+      eval "$var=\"\$val\""
+    else
+      warnmsg "порог '$key' неизвестен и пропущен"
+    fi
+  done <"$f"
+}
+
+explain_checks() {
+  local want="${1:-all}"
+  cat <<'EXPLAIN'
+check_id                     section        что проверяется                                 порог
+context_privileges           context        права запуска, доступ к dmesg/journal/docker     uid=0, dmesg, docker
+context_app_ns               context        namespace приложения ELMA найден                helm-релиз elma365
+context_deps_ns              context        namespace зависимостей найден                   поды в namespace
+host_hostname_case           context        hostname пригоден для Kubernetes                [a-z0-9-]
+host_disk_root               host           место на корне и в data                         80% / 90%
+host_inode                   host           inode на корне                                  80%
+host_memory                  host           доступная память                                10% / 15%
+oom                          host           OOM в журнале ядра                              любое совпадение
+host_ulimit_n                host           лимит открытых файлов у сервиса                 65535
+host_journald                host           политика хранения журналов                      SystemMaxUse >= 512M
+host_swap                    host           swap при признаках нехватки памяти              swap>0 + OOM/eviction
+host_registry_size           host           место под образы registry, свободно на /var    50 ГБ
+docker_daemon                docker         docker info отвечает                            rc=0
+docker_containers            docker         контейнеры хоста запущены                       elma365 среди running
+docker_space                 docker         место docker, dangling-образы                   50 ГБ, 0 dangling
+docker_events_inner          docker         остановки контейнеров внутри runtime            >=3 die/kill за 1 час
+k8s_readyz                   k8s-core       healthz/readyz                                  ok
+k8s_node_pressure            k8s-core       давление на узлах                               любое True
+k8s_pki_certs                k8s-core       сроки сертификатов кластера                     30 дн / 7 дн
+k8s_kubelet_log              k8s-core       ошибки kubelet                                  любая ошибка
+etcd_db_size                 k8s-core       размер БД etcd                                 80% / 90% от 2 ГБ
+etcd_latency                 k8s-core       задержка запросов apiserver→etcd                0.1 с
+pod_wait_*                   k8s-workloads  под не может запуститься                       CrashLoop/ImagePull/...
+pod_oom_*                    k8s-workloads  под убит по памяти                             OOMKilled
+pod_restarts_*               k8s-workloads  перезапуски с поправкой на возраст             50 / 5 за 24 ч
+k8s_events_by_reason         k8s-workloads  события-отказы по причинам                     5 одного reason
+k8s_evicted                  k8s-workloads  вытесненные поды                               любое
+k8s_deploy_conditions        k8s-workloads  условия деплойментов                           Available/Progressing=False
+k8s_pvc_usage                k8s-workloads  заполнение PVC                                 80% / 90%
+applet_secret_mappings       k8s-workloads  secretMappings для сервисов расширений         0 при наличии подов
+applet_no_env_*              k8s-workloads  у контейнера нет env/envFrom                    нет ни одной
+migration                    elma           состояние миграций /migration/states            failed/error
+jwt_certs                    elma           сроки auth-jwt / vahter-jwt                     30 дн / 7 дн
+license_status               elma           срок лицензии                                   данных нет -> SKIP
+elma_core_services           elma           базовые сервисы платформы на месте              auth main front deploy
+elma_versions_consistent     elma           тег образа совпадает с версией чарта            расхождение
+pg_version_supported         deps           версия PostgreSQL поддерживается                13+
+pg_connections               deps           соединения к PostgreSQL                         80% / 95%
+pg_idle_in_txn               deps           сессии idle in transaction                      5 / 30 мин
+pg_long_xact                 deps           долгие транзакции                               5 мин
+deps_mongo                   deps           MongoDB отвечает                                rc=0
+mongo_collections            deps           крупнейшие коллекции (информация)               —
+rabbitmq_stuck               deps           очереди без консьюмеров                          depth>0 и consumers=0
+rabbitmq_version             deps           версия RabbitMQ для версии чарта                v4 при чарте >= 2026.10
+deps_valkey                  deps           Valkey: used/max, evicted                       85% / 95%
+minio_maintenance            deps           следы обслуживания/бэкапа в MinIO                72 ч
+freshness                    backup         свежесть бэкапа                                 72 ч
+backup_locations             backup         какие пути бэкапа существуют                    —
+http_root                    http           приложение отвечает по HTTP                     2xx/3xx
+http_api                     http           /pub/v1 отвечает                                5xx -> FAIL
+http_tls                     http           срок TLS-сертификата                            30 дн / 7 дн
+elma_host_resolve            http           ELMA365_HOST резолвится с хоста                 IPv4 в ответе
+resolv_search                http           search-домены в resolv.conf                     >1 домена
+diff_summary                 system         изменения с прошлого прогона                    стало хуже
+EXPLAIN
+}
+
 main() {
   detect_environment
   detect_privileges
@@ -2517,22 +2767,36 @@ main() {
     exit 0
   fi
 
+  if [ -n "$EXPLAIN" ]; then
+    explain_checks "$EXPLAIN"
+    exit 0
+  fi
+
+  if [ -n "$THRESHOLDS_FILE" ]; then
+    load_thresholds "$THRESHOLDS_FILE"
+  fi
+
   prepare_report_dir
   print_banner
 
   detect_namespaces
 
-  s_context
-  s_host
-  s_docker
-  s_k8s_core
-  s_k8s_workloads
-  s_applets
-  s_elma
-  s_deps
-  s_backup_update
-  s_http
-  s_logs
+  if [ -n "$ONLY$SKIP_SECTIONS" ]; then
+    finding INFO system collection_scope "Сбор ограничен ключами --only/--skip: раздел может быть неполным" \
+      "only=${ONLY:-нет} skip=${SKIP_SECTIONS:-нет}" "полный набор — запуск без --only/--skip"
+  fi
+
+  want_section context      && s_context
+  want_section host         && s_host
+  want_section docker       && s_docker
+  want_section k8s-core     && s_k8s_core
+  want_section k8s-workloads && s_k8s_workloads
+  want_section applets      && s_applets
+  want_section elma         && s_elma
+  want_section deps         && s_deps
+  want_section backup       && s_backup_update
+  want_section http         && s_http
+  want_section logs         && s_logs
 
   cross_rules
   compute_diff
@@ -2556,6 +2820,15 @@ main() {
       log "${C_D}анализ: bash-правила (анализатор не найден)${C_0}"
       log "${C_D}  скачать: $0 --fetch-analyzer --analyze $REPORT_DIR${C_0}"
     fi
+  fi
+
+  if [ "$NO_RAW" -eq 1 ]; then
+    local raw_mb rn
+    raw_mb=$(du -sm "$RAW_DIR" 2>/dev/null | awk '{print $1}')
+    rn=$(ls -1 "$RAW_DIR" 2>/dev/null | awk 'END{print NR+0}')
+    finding INFO system no_raw "Сырые данные удалены по --no-raw: $rn файлов, ${raw_mb:-0} МБ" "--no-raw" ""
+    rm -rf "$RAW_DIR"
+    build_hypotheses
   fi
 
   [ "$ARCHIVE" -eq 1 ] && tar -czf "$REPORT_DIR.tar.gz" -C "$(dirname "$REPORT_DIR")" "$(basename "$REPORT_DIR")" 2>/dev/null \
