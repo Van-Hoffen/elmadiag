@@ -1182,6 +1182,16 @@ s_k8s_core() {
     finding OK k8s-core nodes "Все узлы Ready ($total)" "" ""
   fi
 
+  # На многоузловом кластере часть проверок идёт только по одному узлу.
+  if [ "${total:-0}" -gt 1 ]; then
+    local first_node
+    first_node=$(printf '%s\n' "$nodes_ready" | sed -n '1s/=.*//p')
+    finding INFO k8s-core nodes_scope \
+      "Кластер из $total узлов: проверки уровня узла и kubelet выполнены только для $first_node" \
+      "остальные узлы: $(printf '%s\n' "$nodes_ready" | sed -n '2,$s/=.*//p' | tr '\n' ' ')" \
+      "многоузловой кластер обслуживают отдельно: остальные узлы здесь не проверялись"
+  fi
+
   # --- Условия узлов: давление, которого не видно в Ready ---
   # MemoryPressure не переводит узел в NotReady: kubelet тихо вытесняет поды.
   kcaps k8s_node_pressure 25 "get nodes -o jsonpath='{range .items[*]}{.metadata.name}{\"|\"}{.status.conditions[?(@.type==\"MemoryPressure\")].status}{\"/\"}{.status.conditions[?(@.type==\"DiskPressure\")].status}{\"/\"}{.status.conditions[?(@.type==\"PIDPressure\")].status}{\"\n\"}{end}'"
