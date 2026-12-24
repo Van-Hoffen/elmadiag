@@ -10,7 +10,8 @@ elmadiag_analyze.py — анализ отчёта elmadiag.sh
     ./elmadiag_analyze.py --report-dir <каталог отчёта>
     ./elmadiag_analyze.py <каталог отчёта>
 
-Пишет: hypotheses.tsv (перезаписывает) и report.md (перезаписывает).
+Пишет: hypotheses.tsv (перезаписывает) и analysis.md — короткий блок для отчёта.
+Текст report.md рисует bash: у отчёта один владелец.
 Требует только стандартную библиотеку. Python 3.6+.
 """
 
@@ -21,7 +22,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-VERSION = "2.5.0"
+VERSION = "2.6.0"
 
 # Порядок слоёв: чем ниже слой, тем важнее его отказ как причина.
 LAYER_WEIGHT = {
@@ -1153,6 +1154,34 @@ def render(rep, hyps, path):
         fh.write("\n".join(lines) + "\n")
 
 
+def render_analysis(rep, hyps, path):
+    """Короткий блок «Анализ» для вставки в отчёт bash.
+
+    Полный markdown рисует bash — здесь только то, чего он посчитать не может:
+    сколько находок сведено в одну причину и во что именно.
+    """
+    lines = []
+    a = lines.append
+    counts = rep.counts()
+    total = sum(counts.values()) if counts else 0
+    a("## Анализ (python)")
+    a("")
+    if not hyps:
+        a("Гипотез нет: отклонений, требующих объяснения, не найдено.")
+        open(os.path.join(path, "analysis.md"), "w").write("\n".join(lines) + "\n")
+        return
+    a("Находок: %d, из них FAIL: %d, WARN: %d, SKIP: %d. Сведено в %d гипотез(ы)."
+      % (total, counts.get("FAIL", 0), counts.get("WARN", 0), counts.get("SKIP", 0), len(hyps)))
+    a("")
+    for i, h in enumerate(hyps[:5], 1):
+        a("%d. %s — %s" % (i, h.confidence, h.title))
+        if h.next_step:
+            a("   → %s" % h.next_step)
+    if len(hyps) > 5:
+        a("Остальные %d — в hypotheses.tsv." % (len(hyps) - 5))
+    open(os.path.join(path, "analysis.md"), "w").write("\n".join(lines) + "\n")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Анализ отчёта elmadiag: ранжированные гипотезы о неисправности"
@@ -1178,7 +1207,7 @@ def main(argv=None):
     rep = Report(path)
     hyps = analyze(rep)
     write_hypotheses(os.path.join(path, "hypotheses.tsv"), hyps)
-    render(rep, hyps, os.path.join(path, "report.md"))
+    render_analysis(rep, hyps, path)
 
     if not args.quiet:
         c = rep.counts()

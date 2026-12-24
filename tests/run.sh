@@ -44,13 +44,17 @@ dups=$(cut -f3 "$tmp/hypotheses.tsv" | grep -c "rabbitmq" || true)
   || bad "дедупликация" "гипотез про один под: $dups"
 
 # отчёт: файл создан, без незаполненных подстановок
-if [ -s "$tmp/report.md" ]; then
-  ok "report.md" "создан"
-  grep -q '"None"\|=None\|None$' "$tmp/report.md" \
-    && bad "report.md" "в отчёт попали None" || ok "report.md" "без None"
+# анализатор больше не рисует отчёт целиком: он отдаёт короткий блок analysis.md,
+# а report.md рисует bash (один владелец текста)
+if [ -s "$tmp/analysis.md" ]; then
+  ok "analysis.md" "создан"
+  grep -q '"None"\|=None\|None$' "$tmp/analysis.md" \
+    && bad "analysis.md" "в блок попали None" || ok "analysis.md" "без None"
 else
-  bad "report.md" "не создан"
+  bad "analysis.md" "не создан"
 fi
+[ -e "$tmp/report.md" ] && bad "report.md" "анализатор снова пишет отчёт" \
+  || ok "report.md" "пишет только bash"
 
 # 3. переносимый сервис без секретов: одна конкретная гипотеза вместо
 #    «под не запускается» + «нет secretMappings»

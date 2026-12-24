@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.5.0"
+VERSION="2.6.0"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -191,6 +191,18 @@ elmadiag.sh — диагностика инстанса ELMA365 On-Premises (rea
   1  есть отклонения (WARN/FAIL)
   2  ошибка запуска или окружения
   3  сбор неполный (исчерпан бюджет / нет доступа)
+Зачем нужен python3
+  Скрипт работает и без него: bash собирает данные, проставляет уровни
+  OK/WARN/FAIL/SKIP и рисует отчёт по простым правилам.
+  Анализатор (analyze/elmadiag_analyze.py) добавляет то, чего правила не умеют:
+    * сводит десяток находок к одной причине — «шесть подов упали в 14:07,
+      это ребут хоста», а не шесть отдельных отказов;
+    * снимает производные симптомы, когда точная причина уже найдена;
+    * сопоставляет слои: память + OOMKilled, диск + Pending-PVC, HTTP + зависимости;
+    * считает пороги из thresholds.tsv, а не из зашитых чисел.
+  Итог: меньше строк, которые надо читать, и один ответ вместо семи гипотез.
+  Если python3 нет — скрипт предложит скачать анализатор: --fetch-analyzer.
+
 EOF
 }
 
@@ -2558,7 +2570,12 @@ render_report_bash() {
       echo
     fi
 
-    echo "## Отклонения по разделам"
+    if [ -s "$REPORT_DIR/analysis.md" ]; then
+    echo
+    cat "$REPORT_DIR/analysis.md"
+  fi
+
+  echo "## Отклонения по разделам"
     echo
     local sec
     for sec in host docker k8s-core k8s-workloads elma deps backup http logs correlation; do
@@ -2887,9 +2904,8 @@ main() {
   fi
 
   # Один владелец текста отчёта: если анализатор отработал, отчёт написал он.
-  if [ "${REPORT_MODE:-bash}" != "python" ]; then
-    render_report_bash
-  fi
+  # Отчёт рисует только bash; python поставляет hypotheses.tsv и analysis.md.
+  render_report_bash
 
   if [ "$NO_RAW" -eq 1 ]; then
     local raw_mb rn
