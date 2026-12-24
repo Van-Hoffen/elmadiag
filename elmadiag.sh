@@ -2765,7 +2765,8 @@ load_thresholds() {
 
 explain_checks() {
   local want="${1:-all}"
-  cat <<'EXPLAIN'
+  local tbl
+  tbl=$(cat <<'EXPLAIN'
 check_id                     section        что проверяется                                 порог
 context_privileges           context        права запуска, доступ к dmesg/journal/docker     uid=0, dmesg, docker
 context_app_ns               context        namespace приложения ELMA найден                helm-релиз elma365
@@ -2822,6 +2823,21 @@ elma_host_resolve            http           ELMA365_HOST резолвится с
 resolv_search                http           search-домены в resolv.conf                     >1 домена
 diff_summary                 system         изменения с прошлого прогона                    стало хуже
 EXPLAIN
+)
+  case "$want" in
+    all|"")
+      printf '%s\n' "$tbl" ;;
+    *)
+      printf '%s\n' "$tbl" | sed -n '1p'
+      local hit
+      hit=$(printf '%s\n' "$tbl" | awk -v w="$want" 'NR>1 && index($1, w)==1')
+      if [ -n "$hit" ]; then
+        printf '%s\n' "$hit"
+      else
+        printf 'проверка с таким check_id не найдена: %s\n' "$want"
+        return 1
+      fi ;;
+  esac
 }
 
 main() {

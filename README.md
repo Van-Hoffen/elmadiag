@@ -98,6 +98,7 @@ findings.tsv     level, section, check_id, message, evidence, hint
 metrics.tsv      key, value, source — числа для корреляций
 entities.tsv     kind, namespace, name, status, restarts, age, extra
 hypotheses.tsv   rank, confidence, title, evidence, next_step
+analysis.md      короткий блок анализатора, который bash вставляет в отчёт
 thresholds.tsv   применённые пороги (один источник для bash и python)
 diff.tsv         изменения с прошлого прогона (при --diff)
 raw/             сырые выводы, с маскированием (чувствительные)
@@ -146,12 +147,13 @@ analyzer.log     журнал python-анализа
     --no-python         только bash
     --offline           не обращаться в интернет (запрещает скачивание анализатора)
     --archive           упаковать в tar.gz
-    --no-raw            не сохранять сырые данные (остаётся только сводка)
+    --no-raw            удалить сырые данные после сбора (остаётся сводка)
     --only LIST         только эти разделы (context,host,docker,k8s-core,
                         k8s-workloads,applets,elma,deps,backup,http,logs)
     --skip LIST         все разделы, кроме этих
     --thresholds FILE   свои пороги (key=value, ключи как в thresholds.tsv)
     --explain [CHECK]   что проверяет проверка и при каком пороге
+                        (без аргумента — все, с аргументом — по префиксу id)
 -y, --yes  -q, --quiet  -v, --verbose  -h, --help  -V, --version
 ```
 
@@ -180,6 +182,9 @@ analyzer.log     журнал python-анализа
 - Проверено на **Standard (KinD)**, ELMA365 2026.10.4, один узел. Ветка
   Enterprise (внешние `kubectl`/`helm`) реализована, но на живом стенде
   Enterprise ещё не прогонялась.
+- На многоузловом кластере проверки уровня узла и kubelet выполняются только
+  для первого узла. В отчёте это сказано отдельной строкой (`nodes_scope`),
+  остальные узлы не проверялись.
 - Не диагностирует Windows-стенды и внешние managed-БД.
 - Пороги — эвристики; в отчёте видно, какой порог применён.
 - Ничего не чинит. Это диагностика, а не runbook-бот.
