@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.9"
+VERSION="2.7.0"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -352,7 +352,13 @@ kout() { # выполнить kubectl-команду и вернуть stdout; �
   local out
   out=$(timeout "$CMD_TIMEOUT" sh -c "$1" 2>/dev/null)
   KOUT_RC=$?
+  # ELMADIAG_DEBUG=1 показывает, что именно запускалось и сколько вернулось.
+  if [ "${ELMADIAG_DEBUG:-0}" = "1" ]; then
+    printf 'kout rc=%s bytes=%s cmd=%s\n' "$KOUT_RC" "${#out}" "$1" >&2
+  fi
   printf '%s' "$out"
+  # Без этого функция всегда возвращала 0: последний printf перекрывал код.
+  return "$KOUT_RC"
 }
 
 pg_sql() { # id "SQL" — запрос передаётся через stdin, пароль не попадает в аргументы
@@ -1619,6 +1625,11 @@ EOF
     else
       finding OK k8s-workloads k8s_pvc_usage "Заполнение томов в норме ($pvc_checked проверено)" "" ""
     fi
+  else
+    finding SKIP k8s-workloads k8s_pvc_usage \
+      "Заполнение томов не проверено: ни один под с PVC не удалось опросить" \
+      "df внутри пода недоступен, либо PVC не смонтированы в поды" \
+      "проверить вручную: kubectl exec <pod> -- df -h"
   fi
 
   caps k8s_top_pods 20 "$KUBECTL top pods -A 2>&1 | head -25"
@@ -2468,6 +2479,15 @@ s_logs() {
     done < <(awk -F'\t' '$3 ~ /^pod_wait_/ {sub(/^pod_wait_/,"",$3); i=index($3,"."); if (i>0) print substr($3,1,i-1)"\t"substr($3,i+1)}' "$FINDINGS" 2>/dev/null)
   fi
   if [ "$n" -eq 0 ]; then
+    local pods_known
+    pods_known=$(awk -F'\t' '$1=="pod"' "$ENTITIES" 2>/dev/null | grep -c . || true)
+    if [ "${pods_known:-0}" -eq 0 ]; then
+      finding SKIP logs podlogs \
+        "Список подов не собран: раздел K8s не запускался (--only) или кластер недоступен" \
+        "entities.tsv пуст" \
+        "запустить без --only или вместе с k8s-workloads"
+      return 0
+    fi
     finding OK logs podlogs "Подозрительных подов для снятия журналов нет" "" ""
   fi
 }
