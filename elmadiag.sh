@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.7.1"
+VERSION="2.7.2"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -1034,10 +1034,11 @@ s_host() {
   local swap_kb oom_n evict_n
   swap_kb=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null)
   oom_n=$(grep -c . "$RAW_DIR/host_dmesg_oom.txt" 2>/dev/null || true)
-  evict_n=$(awk -F'\t' '$1=="pod" && $7 ~ /OOM|Evicted/ {n++} END{print n+0}' "$ENTITIES" 2>/dev/null)
+  # eviction считаем не здесь: s_host идёт раньше s_k8s_workloads, и $ENTITIES
+  # на этот момент пуст. Смотрим только OOM из своего же журнала ядра.
   if [ -n "${swap_kb:-}" ]; then
     metric host.swap_kb "$swap_kb" "/proc/meminfo"
-    if [ "${swap_kb:-0}" -gt 0 ] && { [ "${oom_n:-0}" -gt 0 ] || [ "${evict_n:-0}" -gt 0 ]; }; then
+    if [ "${swap_kb:-0}" -gt 0 ] && [ "${oom_n:-0}" -gt 0 ]; then
       finding WARN host host_swap "Swap включён ($((swap_kb / 1024)) МБ) при признаках нехватки памяти" "swap + OOM/eviction" "для Kubernetes и MongoDB swap отключают: swapoff -a"
     elif [ "${swap_kb:-0}" -gt 0 ]; then
       finding INFO host host_swap "Swap включён ($((swap_kb / 1024)) МБ), признаков нехватки памяти нет" "swap на K8s не рекомендуется, но симптомов пока нет" ""

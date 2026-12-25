@@ -22,7 +22,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-VERSION = "2.7.1"
+VERSION = "2.7.2"
 
 # Порядок слоёв: чем ниже слой, тем важнее его отказ как причина.
 LAYER_WEIGHT = {
