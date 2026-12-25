@@ -22,7 +22,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-VERSION = "2.7.2"
+VERSION = "2.8.0"
 
 # Порядок слоёв: чем ниже слой, тем важнее его отказ как причина.
 LAYER_WEIGHT = {
@@ -999,9 +999,9 @@ def render(rep, hyps, path):
     a("")
     a("## Итог")
     a("")
-    a("| FAIL | WARN | SKIP | OK |")
-    a("|------|------|------|----|")
-    a("| %d | %d | %d | %d |" % (nf, nw, ns, ni))
+    a("| FAIL | WARN | SKIP | INFO | OK |")
+    a("|------|------|------|------|----|")
+    a("| %d | %d | %d | %d | %d |" % (nf, nw, ns, rep.counts().get("INFO", 0), ni))
     a("")
     if nf:
         a(

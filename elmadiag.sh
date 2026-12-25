@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.7.2"
+VERSION="2.8.0"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -96,6 +96,7 @@ CMDLOG=""
 KUBECTL=""
 HELM=""
 KUBE_OK=0
+INCOMPLETE=0
 KUBE_RC=127
 DPS_RC=0
 DPS_NAMES=""
@@ -2709,6 +2710,7 @@ render_report_bash() {
   local out="$REPORT/report.md"
   local nf nw ns ni
   nf=$(count_level FAIL); nw=$(count_level WARN); ns=$(count_level SKIP); ni=$(count_level OK)
+  ninf=$(count_level INFO)
 
   {
     echo "# Диагностика ELMA365 — $(date '+%Y-%m-%d %H:%M:%S %Z')"
@@ -2728,11 +2730,18 @@ render_report_bash() {
     echo "- Анализ: bash-правила (анализатор не запускался или упал)"
   fi
     echo
+  if [ "${ninf:-0}" -gt 0 ]; then
+    echo "## Информационные отметки"
+    echo
+    awk -F'\t' '$1=="INFO"{printf "- **%s**: %s%s\n", $2, $4, ($5!=""?" — "$5:"")}' "$FINDINGS"
+    echo
+  fi
+
     echo "## Итог"
     echo
-    echo "| FAIL | WARN | SKIP | OK |"
-    echo "|------|------|------|----|"
-    echo "| $nf | $nw | $ns | $ni |"
+    echo "| FAIL | WARN | SKIP | INFO | OK |"
+    echo "|------|------|------|------|----|"
+    echo "| $nf | $nw | $ns | $ninf | $ni |"
     echo
     if [ "$nf" -eq 0 ] && [ "$nw" -eq 0 ]; then
       echo "**Критичных отклонений не обнаружено.**"
@@ -3076,6 +3085,7 @@ main() {
   prepare_report_dir
   print_banner
 
+  [ "${KUBE_OK:-0}" -eq 1 ] || INCOMPLETE=1
   detect_namespaces
 
   if [ -n "$ONLY$SKIP_SECTIONS" ]; then
@@ -3186,7 +3196,12 @@ main() {
   }
 
   if [ "$nf" -gt 0 ] || [ "$nw" -gt 0 ]; then exit 1; fi
-  if [ "$nskip" -gt 0 ]; then exit 3; fi
+  # 3 — только «сбор неполон по вине инструмента», а не «компонента нет».
+  if [ "${INCOMPLETE:-0}" -eq 1 ]; then
+    printf 'Сбор неполный: кластер недоступен или исчерпан бюджет времени.\n'
+    printf 'Проверок не выполнено (SKIP): %s — они перечислены в отчёте.\n' "$nskip"
+    exit 3
+  fi
   exit 0
 }
 
