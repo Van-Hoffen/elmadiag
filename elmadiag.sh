@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="3.0.0"
+VERSION="3.0.1"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -100,6 +100,7 @@ INCOMPLETE=0
 KUBE_RC=127
 DPS_RC=0
 DPS_NAMES=""
+KUBECTL_WHY=""
 APPLETS_NS=""
 APP_RELEASE=""
 APP_NS_SRC=""
@@ -525,15 +526,22 @@ detect_environment() {
 
   # Выбор kubectl: наличие бинарника ещё не значит, что есть доступ к кластеру.
   # Пробуем кандидатов по очереди и берём первого, кто реально отвечает.
-  local cand
-  for cand in "kubectl" \
-              "${ELMA_CONTAINER:+docker exec -i $ELMA_CONTAINER kubectl}"; do
+  # Порядок важен: на Standard кластер живёт внутри контейнера ELMA365,
+  # а хостовый kubectl, если он есть, обычно без доступа к нему.
+  # Без -i: stdin в скрипте может быть закрыт, и docker exec -i падает.
+  local cand cand_err=""
+  for cand in \
+      "${ELMA_CONTAINER:+docker exec $ELMA_CONTAINER kubectl}" \
+      "${ELMA_CONTAINER:+docker exec -i $ELMA_CONTAINER kubectl}" \
+      "kubectl"; do
     [ -z "$cand" ] && continue
     if kout "$cand get ns" >/dev/null 2>&1; then
       KUBECTL="$cand"
       break
     fi
+    [ -z "$cand_err" ] && cand_err="$cand -> $(kout "$cand get ns" 2>&1 | head -1 | cut -c1-120)"
   done
+  KUBECTL_WHY="${cand_err:-}"
   if [ -z "$KUBECTL" ] && [ "$inside" -eq 1 ] && command -v kubectl >/dev/null 2>&1; then
     KUBECTL="kubectl"
   fi
@@ -549,6 +557,8 @@ detect_environment() {
     kout "$KUBECTL get ns" >/dev/null 2>&1
     KUBE_RC=$?
   else
+    # не подменяем настоящую причину на 127: если пробные вызовы что-то
+    # ответили, это и есть причина
     KUBE_RC=127
   fi
   if [ "${KUBE_RC:-1}" -eq 0 ]; then KUBE_OK=1; else KUBE_OK=0; fi
@@ -1208,7 +1218,7 @@ s_k8s_supported() {
       why="kubectl есть, но не отвечает (rc=${KUBE_RC:-?})"
     fi
     finding SKIP k8s core "Kubernetes недоступен: $why" \
-      "KUBECTL='${KUBECTL:-}' ELMA_CONTAINER='${ELMA_CONTAINER:-}' docker_ps_rc=${DPS_RC:-?} kube_rc=${KUBE_RC:-?}" \
+      "KUBECTL='${KUBECTL:-}' ELMA_CONTAINER='${ELMA_CONTAINER:-}' docker_ps_rc=${DPS_RC:-?} kube_rc=${KUBE_RC:-?} ${KUBECTL_WHY:+probe: $KUBECTL_WHY}" \
       "проверить вручную: docker ps | grep elma365; docker exec -i ${ELMA_CONTAINER:-elma365} kubectl get ns"
     return 1
   fi
