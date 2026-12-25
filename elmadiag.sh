@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.7"
+VERSION="2.6.8"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -344,8 +344,15 @@ caps() { # id timeout "shell command"
   cap "$id" "$tmo" sh -c "$cmd"
 }
 
-kout() { # выполнить kubectl-команду и вернуть stdout
-  timeout "$CMD_TIMEOUT" sh -c "$1" 2>/dev/null
+nlines() { # число непустых строк во входе (пусто = 0, а не 1)
+  printf '%s\n' "${1:-}" | grep -c . || true
+}
+KOUT_RC=0
+kout() { # выполнить kubectl-команду и вернуть stdout; код — в KOUT_RC
+  local out
+  out=$(timeout "$CMD_TIMEOUT" sh -c "$1" 2>/dev/null)
+  KOUT_RC=$?
+  printf '%s' "$out"
 }
 
 pg_sql() { # id "SQL" — запрос передаётся через stdin, пароль не попадает в аргументы
@@ -585,7 +592,8 @@ detect_namespaces() {
   fi
   if [ -z "$ns" ]; then
     # Первый namespace, начинающийся с elma365: суффикс у каждого свой.
-    ns=$(kout "$KUBECTL get ns -o name" 2>/dev/null | sed -n 's#^namespace/##p' | grep -i '^elma365' | head -1)
+    ns=$(kout "$KUBECTL get ns -o name" 2>/dev/null | sed -n 's#^namespace/##p' \
+      | grep -i '^elma365' | grep -viE 'applets|dbs' | head -1)
     [ -n "$ns" ] && APP_NS_SRC="найден по имени namespace $ns"
   fi
   APP_NS="$ns"
@@ -1265,7 +1273,7 @@ s_k8s_core() {
   local nodes_ready
   nodes_ready=$(kout "$KUBECTL get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.status.conditions[?(@.type==\"Ready\")].status}{\"\\n\"}{end}'")
   local total notready
-  total=$(printf '%s\n' "$nodes_ready" | awk 'END{print NR+0}')
+  total=$(nlines "$nodes_ready")
   notready=$(printf '%s\n' "$nodes_ready" | grep -c '=False' || true)
   metric k8s.nodes_total "$total" "kubectl get nodes"
   metric k8s.nodes_not_ready "$notready" "kubectl get nodes"
@@ -1491,7 +1499,11 @@ EOF
   if [ "${not_running:-0}" -gt 0 ]; then
     finding WARN k8s-workloads pods_not_running "Подов не в Running/Succeeded: $not_running из $total_pods" "kubectl get pods -A" "kubectl get pods -A | grep -vE 'Running|Completed'"
   else
-    finding OK k8s-workloads pods_not_running "Все поды в Running/Succeeded ($total_pods)" "" ""
+    if [ "$total_pods" -eq 0 ]; then
+      finding SKIP k8s-workloads pods_not_running "Список подов не получен — кластер не ответил" "kubectl get pods -A" "проверить доступ к кластеру"
+    else
+      finding OK k8s-workloads pods_not_running "Все поды в Running/Succeeded ($total_pods)" "" ""
+    fi
   fi
 
   kcaps k8s_events 30 "get events -A --sort-by=.lastTimestamp"
@@ -1563,13 +1575,13 @@ EOF
     }')
   if [ -n "${dep_bad:-}" ]; then
     local dep_bad_n
-    dep_bad_n=$(printf '%s\n' "$dep_bad" | awk 'END{print NR+0}')
+    dep_bad_n=$(nlines "$dep_bad")
     finding WARN k8s-workloads k8s_deploy_conditions \
       "Деплойменты не в норме: $dep_bad_n" "$(printf '%s' "$dep_bad" | head -3 | tr '\n' ';')" \
       "kubectl -n <ns> describe deploy <name>"
   elif [ -n "${dep_cond:-}" ]; then
     local dep_tot
-    dep_tot=$(printf '%s\n' "$dep_cond" | awk 'END{print NR+0}')
+    dep_tot=$(nlines "$dep_cond")
     finding OK k8s-workloads k8s_deploy_conditions "Все деплойменты доступны ($dep_tot)" "" ""
   fi
 
@@ -1689,7 +1701,11 @@ s_applets() {
   metric applets.secret_mappings "$mappings" "kubectl get cm elma365-babysitter-config"
 
   if [ "$total" -eq 0 ]; then
-    finding OK k8s-workloads applets "Переносимых сервисов нет" "" ""
+    if [ "${KOUT_RC:-0}" -ne 0 ] || [ -z "${podlist:-}" ]; then
+      finding SKIP k8s-workloads applets "Список подов в $ans не получен — раздел не собран" "kubectl get pods -n $ans" "проверить доступ к кластеру"
+    else
+      finding OK k8s-workloads applets "Переносимых сервисов нет ($ans)" "" ""
+    fi
     return 0
   fi
 
@@ -1749,7 +1765,7 @@ s_elma() {
   fi
 
   if [ -z "$APP_NS" ]; then
-    finding FAIL elma app_namespace "Namespace приложения не найден: ELMA365 не развёрнута или релиз сломан" "helm list -A | grep elma365; kubectl get ns | grep elma365-" "проверить установку ELMA365"
+    finding SKIP elma app_namespace "Namespace приложения не определён — раздел не собран, это не признак поломки" "helm list -A | grep elma365; kubectl get ns | grep elma365-" "проверить установку ELMA365"
     return 0
   fi
   finding INFO elma app_namespace "Namespace приложения: $APP_NS" "" ""
