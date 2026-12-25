@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.1"
+VERSION="2.6.2"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -479,11 +479,6 @@ detect_environment() {
   [ -f /.dockerenv ] && inside=1
   [ "${KUBERNETES_SERVICE_HOST:-}" != "" ] && inside=1
 
-  # kubectl на хосте?
-  if command -v kubectl >/dev/null 2>&1 && kout "kubectl version --client" >/dev/null 2>&1; then
-    KUBECTL="kubectl"
-  fi
-
   # контейнер ELMA365
   if [ -z "$ELMA_CONTAINER" ]; then
     if command -v docker >/dev/null 2>&1; then
@@ -506,10 +501,17 @@ detect_environment() {
     fi
   fi
 
-  if [ -z "$KUBECTL" ] && [ -n "$ELMA_CONTAINER" ] && command -v docker >/dev/null 2>&1; then
-    KUBECTL="docker exec -i $ELMA_CONTAINER kubectl"
-  fi
-
+  # Выбор kubectl: наличие бинарника ещё не значит, что есть доступ к кластеру.
+  # Пробуем кандидатов по очереди и берём первого, кто реально отвечает.
+  local cand
+  for cand in "kubectl" \
+              "${ELMA_CONTAINER:+docker exec -i $ELMA_CONTAINER kubectl}"; do
+    [ -z "$cand" ] && continue
+    if kout "$cand get ns" >/dev/null 2>&1; then
+      KUBECTL="$cand"
+      break
+    fi
+  done
   if [ -z "$KUBECTL" ] && [ "$inside" -eq 1 ] && command -v kubectl >/dev/null 2>&1; then
     KUBECTL="kubectl"
   fi
@@ -2560,6 +2562,8 @@ render_report_bash() {
     echo "- Анализ: bash-правила (анализатор отключён флагом --no-python)"
   elif [ -z "${PYTHON_BIN:-}" ]; then
     echo "- Анализ: bash-правила (python3 не найден)"
+  elif [ "${REPORT_MODE:-bash}" = "python" ]; then
+    echo "- Анализ: python-корреляции"
   else
     echo "- Анализ: bash-правила (анализатор не запускался или упал)"
   fi
