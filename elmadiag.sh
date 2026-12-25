@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.2"
+VERSION="2.6.3"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -2936,6 +2936,20 @@ main() {
   want_section logs         && s_logs
 
   cross_rules
+  # Команды, которые не отработали: это должно быть видно в отчёте,
+  # а не тонуть в raw/ — иначе «всё в норме» врёт про качество сбора.
+  if [ -s "$CMDLOG" ]; then
+    local cf_n cf_list
+    cf_n=$(awk -F'\t' '$2 != 0 && $2 != ""' "$CMDLOG" | awk 'END{print NR+0}')
+    if [ "${cf_n:-0}" -gt 0 ]; then
+      cf_list=$(awk -F'\t' '$2 != 0 && $2 != "" {printf "%s(rc=%s) ", $1, $2}' "$CMDLOG" | cut -c1-200)
+      finding INFO system commands_failed \
+        "Команд с ошибкой: $cf_n из $(awk 'END{print NR+0}' "$CMDLOG")" \
+        "$cf_list" \
+        "разбор — commands.tsv (что запускалось) и raw/ (что вернулось)"
+    fi
+  fi
+
   compute_diff
   build_hypotheses
   REPORT_MODE="bash"
