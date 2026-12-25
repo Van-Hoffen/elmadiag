@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.3"
+VERSION="2.6.4"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -348,7 +348,7 @@ kout() { # выполнить kubectl-команду и вернуть stdout
 pg_sql() { # id "SQL" — запрос передаётся через stdin, пароль не попадает в аргументы
   local id="$1" q="${2:-}" tmp="${TMPDIR:-/tmp}/.elmadiag.sql.$$"
   printf '%s\n' "$q" >"$tmp"
-  cap "$id" "$CMD_TIMEOUT" sh -c "$KUBECTL -n $DEPS_NS exec -i $PG_POD -- sh -c 'PGPASSWORD=\$(cat \"\$POSTGRES_PASSWORD_FILE\") psql -U postgres -h 127.0.0.1 -tA -f -'" <"$tmp"
+  cap "$id" "$CMD_TIMEOUT" sh -c "$KUBECTL -n $DEPS_NS exec -i $PG_POD -- sh -c 'PGPASSWORD=\$(cat \"\$POSTGRES_PASSWORD_FILE\") psql -U postgres -h 127.0.0.1 -d \"\${POSTGRES_DATABASE:-postgres}\" -tA -f -'" <"$tmp"
   rm -f "$tmp"
 }
 
@@ -1000,7 +1000,7 @@ s_docker() {
   fi
   caps docker_version 15 'docker version 2>&1 | head -40'
   caps docker_info 25 'docker info 2>&1'
-  caps docker_daemon_json 10 'cat /etc/docker/daemon.json 2>/dev/null'
+  caps docker_daemon_json 10 'cat /etc/docker/daemon.json 2>/dev/null || echo "(файла нет — настройки Docker по умолчанию)"'
   caps docker_ps 25 'docker ps -a --format "{{.Names}}\t{{.Status}}\t{{.Image}}" 2>&1'
   caps docker_df 25 'docker system df -v 2>&1 | head -60'
   caps docker_networks 15 'docker network ls 2>&1'
@@ -1115,7 +1115,7 @@ s_docker() {
     caps inner_ps 25 "docker exec $ELMA_CONTAINER sh -c 'docker ps -a --format \"{{.Names}}\t{{.Status}}\"' 2>&1"
     caps inner_docker_info 25 "docker exec $ELMA_CONTAINER sh -c 'docker info 2>&1 | head -40' 2>&1"
     caps inner_processes 20 "docker exec $ELMA_CONTAINER sh -c 'ps aux | head -30' 2>&1"
-    caps inner_pids 10 "docker exec $ELMA_CONTAINER sh -c 'ls -la /var/run/docker.pid /var/run/containerd/containerd.pid 2>&1' 2>&1"
+    caps inner_pids 10 "docker exec $ELMA_CONTAINER sh -c 'ls -la /var/run/docker.pid /var/run/containerd/containerd.pid 2>&1 || true' 2>&1"
     caps inner_disk 20 "docker exec $ELMA_CONTAINER sh -c 'df -h; echo; du -sh /var/lib/docker 2>/dev/null' 2>&1"
 
     local inner_down
@@ -1572,7 +1572,10 @@ EOF
   fi
 
   caps k8s_top_pods 20 "$KUBECTL top pods -A 2>&1 | head -25"
-  caps k8s_top_nodes 20 "$KUBECTL top nodes -A 2>&1 | head -10"
+  if grep -qi 'Metrics API not available\|metrics not available' "$RAW_DIR/k8s_top_pods.txt" 2>/dev/null; then
+    finding SKIP k8s-core k8s_metrics "Метрик CPU/памяти нет: metrics-server не установлен" "kubectl top" "поставить metrics-server, если нужны top-поды"
+  fi
+  caps k8s_top_nodes 20 "$KUBECTL top nodes 2>&1 | head -10"
 }
 
 s_applets() {
@@ -2378,6 +2381,38 @@ s_logs() {
 # =============================================================================
 
 cross_rules() {
+  # Журналы зависимостей собраны — значит должны быть оценены.
+  # Иначе реальная ошибка (диск MinIO ушёл в offline) лежит в raw/ и никуда не идёт.
+  local dlogs_n
+  if [ -s "$RAW_DIR/dep_pg_logs.txt" ]; then
+    dlogs_n=$(grep -cE 'ERROR:|FATAL:|PANIC:' "$RAW_DIR/dep_pg_logs.txt" 2>/dev/null || true)
+    if [ "${dlogs_n:-0}" -gt 0 ]; then
+      finding WARN deps dep_pg_log_errors "В журнале PostgreSQL $dlogs_n ошибок" \
+        "$(grep -E 'ERROR:|FATAL:|PANIC:' "$RAW_DIR/dep_pg_logs.txt" | tail -1 | cut -c1-120)" \
+        "смотреть raw/dep_pg_logs.txt"
+    else
+      finding OK deps dep_pg_log_errors "Ошибок в журнале PostgreSQL нет" "dep_pg_logs" ""
+    fi
+  fi
+  if [ -s "$RAW_DIR/dep_minio_logs.txt" ]; then
+    if grep -qiE 'taking drive .* offline|incomplete body|unable to write|drive is faulty' "$RAW_DIR/dep_minio_logs.txt" 2>/dev/null; then
+      finding WARN deps dep_minio_log_errors "MinIO сообщает о проблемах с диском" \
+        "$(grep -iE 'taking drive .* offline|incomplete body|unable to write' "$RAW_DIR/dep_minio_logs.txt" | tail -1 | cut -c1-140)" \
+        "проверить диск и inode: df -h, dmesg; смотреть raw/dep_minio_logs.txt"
+    else
+      finding OK deps dep_minio_log_errors "Ошибок в журнале MinIO нет" "dep_minio_logs" ""
+    fi
+  fi
+  if [ -s "$RAW_DIR/dep_mongo_logs.txt" ]; then
+    if grep -qiE 'corrupt|invariant|PANIC|fatal error|WiredTiger error' "$RAW_DIR/dep_mongo_logs.txt" 2>/dev/null; then
+      finding WARN deps dep_mongo_log_errors "MongoDB сообщает о повреждении или панике" \
+        "$(grep -iE 'corrupt|invariant|PANIC|fatal error' "$RAW_DIR/dep_mongo_logs.txt" | tail -1 | cut -c1-140)" \
+        "смотреть raw/dep_mongo_logs.txt, проверить целостность"
+    else
+      finding OK deps dep_mongo_log_errors "Ошибок в журнале MongoDB нет" "dep_mongo_logs" ""
+    fi
+  fi
+
   # правила, которые видны только по совокупности
   local mem_pct oom pod_oom
   mem_pct=$(mnum host.mem_available_pct)
@@ -2946,7 +2981,7 @@ main() {
       finding INFO system commands_failed \
         "Команд с ошибкой: $cf_n из $(awk 'END{print NR+0}' "$CMDLOG")" \
         "$cf_list" \
-        "разбор — commands.tsv (что запускалось) и raw/ (что вернулось)"
+        "разбор — commands.tsv и raw/; часть отказов ожидаема: нет файла, distroless-образ, нет утилиты"
     fi
   fi
 
