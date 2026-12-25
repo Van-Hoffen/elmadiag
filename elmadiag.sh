@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.9.1"
+VERSION="3.0.0"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -1117,6 +1117,8 @@ s_docker() {
   # --- место ---
   local dsize dangling_n dangling_err=0
   dsize=$(awk -F'\t' '$1=="host.docker_dir_size"{v=$2} END{print v}' "$METRICS" 2>/dev/null)
+  # метрика пишется разделом хоста: при --only docker её может не быть
+  [ -n "${dsize:-}" ] || dsize="не измерено (раздел хоста не запускался)"
   grep -qiE 'error|denied|cannot connect' "$RAW_DIR/docker_images_dangling.txt" 2>/dev/null && dangling_err=1
   dangling_n=$(awk 'END{print NR+0}' "$RAW_DIR/docker_images_dangling.txt" 2>/dev/null)
   [ "$dangling_err" -eq 1 ] && dangling_n=""
@@ -1785,13 +1787,13 @@ s_elma() {
     caps elma_helm_json 20 "$HELM list -A -o json 2>&1"
     metric elma.app_namespace "${APP_NS:-unknown}" "helm list"
     if [ -n "$APP_NS" ]; then
-      caps elma_helm_status 25 "$HELM status elma365 -n $APP_NS 2>&1"
+      caps elma_helm_status 25 "$HELM status ${APP_RELEASE:-elma365} -n $APP_NS 2>&1"
       metric elma.helm_revision "$(awk '/^REVISION:/{print $2}' "$RAW_DIR/elma_helm_status.txt" 2>/dev/null)" "helm status"
       metric elma.helm_status "$(awk '/^STATUS:/{print $2}' "$RAW_DIR/elma_helm_status.txt" 2>/dev/null)" "helm status"
       local hst
       hst=$(awk '/^STATUS:/{print $2}' "$RAW_DIR/elma_helm_status.txt" 2>/dev/null)
       if [ -n "${hst:-}" ] && [ "$hst" != "deployed" ]; then
-        finding FAIL elma helm "Релиз helm elma365 в состоянии $hst" "helm status -n $APP_NS" "helm history elma365 -n $APP_NS"
+        finding FAIL elma helm "Релиз helm ${APP_RELEASE:-elma365} в состоянии $hst" "helm status -n $APP_NS" "helm history ${APP_RELEASE:-elma365} -n $APP_NS"
       fi
     fi
     local dbrel
