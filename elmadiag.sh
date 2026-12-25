@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.8"
+VERSION="2.6.9"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -2419,7 +2419,7 @@ s_http() {
       else
         case "$tls_subj" in
           *"|fake")
-            finding WARN http http_tls "Прямо из кластера отдаётся самоподписанный сертификат ingress (Ingress Controller Fake Certificate)" "$tls_subj; $tls_end" "это нормально, если TLS терминируется перед кластером; тогда срок проверять на балансировщике/прокси" ;;
+            finding INFO http http_tls "Прямо из кластера отдаётся самоподписанный сертификат ingress (Ingress Controller Fake Certificate)" "$tls_subj; $tls_end" "это нормально, если TLS терминируется перед кластером; тогда срок проверять на балансировщике/прокси" ;;
           *)
             finding OK http http_tls "Сертификат $tls_host действителен ещё $tls_days дн" "$tls_end" "" ;;
         esac
