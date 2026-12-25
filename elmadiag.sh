@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.6"
+VERSION="2.6.7"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -573,11 +573,19 @@ detect_namespaces() {
   [ -n "$bylabel" ] && { ns="$bylabel"; APP_NS_SRC="найден по метке tier=elma365"; }
   # Метка важнее имени релиза: имя релиза задаёт человек, метку — платформа.
   if [ -z "$ns" ] && [ -n "$HELM" ]; then
-    ns=$(kout "$HELM list -A 2>/dev/null" | awk 'NR>1{print $2; exit}')
+    # Релиз приложения — тот, что не является релизом зависимостей.
+    ns=$(kout "$HELM list -A 2>/dev/null" | awk 'NR>1 && $1 ~ /^elma365/ && $1 !~ /dbs/ {print $2; exit}')
     [ -n "$ns" ] && APP_NS_SRC="найден по helm-релизу в namespace $ns"
   fi
   if [ -z "$ns" ]; then
-    ns=$(kout "$KUBECTL get ns -o name" | sed -n 's#^namespace/\(elma365-[a-z0-9]*\)$#\1#p' | head -1)
+    # Служебные сервисы платформы: имена постоянны, namespace — нет.
+    ns=$(kout "$KUBECTL get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{\" \"}{.metadata.name}{\"\\n\"}{end}'" 2>/dev/null \
+      | awk '$2 ~ /^(deploy|front|auth|babysitter|crm|docflow|event-bus|diskjockey)-/ {print $1; exit}')
+    [ -n "$ns" ] && APP_NS_SRC="найден по поду платформенного сервиса в namespace $ns"
+  fi
+  if [ -z "$ns" ]; then
+    # Первый namespace, начинающийся с elma365: суффикс у каждого свой.
+    ns=$(kout "$KUBECTL get ns -o name" 2>/dev/null | sed -n 's#^namespace/##p' | grep -i '^elma365' | head -1)
     [ -n "$ns" ] && APP_NS_SRC="найден по имени namespace $ns"
   fi
   APP_NS="$ns"
