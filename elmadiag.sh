@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.0"
+VERSION="2.6.1"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -96,6 +96,9 @@ CMDLOG=""
 KUBECTL=""
 HELM=""
 KUBE_OK=0
+KUBE_RC=127
+DPS_RC=0
+DPS_NAMES=""
 APP_NS=""
 DEPS_NS="default"
 DEPS_NS_SRC=""
@@ -239,8 +242,15 @@ redact_stream() {
 finding() { # level section check message [evidence] [hint]
   local level="$1" section="$2" check="$3" msg="$4"
   local ev="${5:-}" hint="${6:-}"
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$level" "$section" "$check" "$(tsv_clean "$msg")" "$(tsv_clean "$ev")" "$(tsv_clean "$hint")" >>"$FINDINGS"
+  local line
+  line=$(printf '%s\t%s\t%s\t%s\t%s\t%s' \
+    "$level" "$section" "$check" "$(tsv_clean "$msg")" "$(tsv_clean "$ev")" "$(tsv_clean "$hint")")
+  # Одна и та же находка не должна повторяться: разделы K8s спрашивают
+  # окружение по несколько раз, и без этого одна причина даёт пять строк.
+  if [ -s "$FINDINGS" ] && grep -qxF "$line" "$FINDINGS" 2>/dev/null; then
+    return 0
+  fi
+  printf '%s\n' "$line" >>"$FINDINGS"
 }
 
 metric() { # key value [source]
@@ -475,13 +485,25 @@ detect_environment() {
   fi
 
   # контейнер ELMA365
-  if [ -z "$ELMA_CONTAINER" ] && command -v docker >/dev/null 2>&1; then
-    local c
-    for c in $(docker ps --format '{{.Names}}' 2>/dev/null); do
-      case "$c" in
-        elma365|*elma365*) ELMA_CONTAINER="$c"; break ;;
-      esac
-    done
+  if [ -z "$ELMA_CONTAINER" ]; then
+    if command -v docker >/dev/null 2>&1; then
+      local c
+      DPS_NAMES=$(docker ps --format '{{.Names}}' 2>/dev/null)
+      DPS_RC=$?
+      for c in $DPS_NAMES; do
+        case "$c" in
+          elma365|*elma365*) ELMA_CONTAINER="$c"; break ;;
+        esac
+      done
+      # запасной путь: контейнер могли переименовать — ищем по образу
+      if [ -z "$ELMA_CONTAINER" ]; then
+        c=$(docker ps --format '{{.Names}}\t{{.Image}}' 2>/dev/null \
+            | awk -F'\t' 'tolower($2) ~ /elma365/ {print $1; exit}')
+        [ -n "$c" ] && ELMA_CONTAINER="$c"
+      fi
+    else
+      DPS_RC=127
+    fi
   fi
 
   if [ -z "$KUBECTL" ] && [ -n "$ELMA_CONTAINER" ] && command -v docker >/dev/null 2>&1; then
@@ -499,11 +521,13 @@ detect_environment() {
     HELM="docker exec $ELMA_CONTAINER helm"
   fi
 
-  if [ -n "$KUBECTL" ] && kout "$KUBECTL get ns" >/dev/null 2>&1; then
-    KUBE_OK=1
+  if [ -n "$KUBECTL" ]; then
+    kout "$KUBECTL get ns" >/dev/null 2>&1
+    KUBE_RC=$?
   else
-    KUBE_OK=0
+    KUBE_RC=127
   fi
+  if [ "${KUBE_RC:-1}" -eq 0 ]; then KUBE_OK=1; else KUBE_OK=0; fi
 
   # python3
   if [ "$NO_PYTHON" -eq 0 ]; then
@@ -1104,7 +1128,24 @@ s_docker() {
 
 s_k8s_supported() {
   if [ "$KUBE_OK" -ne 1 ]; then
-    finding SKIP k8s core "Kubernetes недоступен: нет kubectl/helm и нет контейнера ELMA365" "KUBECTL='${KUBECTL:-}'" "запустить из-под root на хосте ELMA365"
+    local why
+    if [ -n "${ELMA_CONTAINER:-}" ] && command -v docker >/dev/null 2>&1 \
+       && ! docker inspect --type container "$ELMA_CONTAINER" >/dev/null 2>&1; then
+      why="контейнер $ELMA_CONTAINER не найден"
+    elif [ "${KUBE_RC:-1}" -eq 127 ] && [ -z "${ELMA_CONTAINER:-}" ]; then
+      if [ "${DPS_RC:-0}" -eq 0 ] && [ -z "${DPS_NAMES:-}" ]; then
+        why="на хосте нет запущенных контейнеров"
+      else
+        why="нет kubectl на хосте и не найден контейнер ELMA365 (docker ps rc=${DPS_RC:-?})"
+      fi
+    elif [ "${KUBE_RC:-1}" -eq 127 ]; then
+      why="контейнер ${ELMA_CONTAINER} найден, но kubectl внутри него недоступен"
+    else
+      why="kubectl есть, но не отвечает (rc=${KUBE_RC:-?})"
+    fi
+    finding SKIP k8s core "Kubernetes недоступен: $why" \
+      "KUBECTL='${KUBECTL:-}' ELMA_CONTAINER='${ELMA_CONTAINER:-}' docker_ps_rc=${DPS_RC:-?} kube_rc=${KUBE_RC:-?}" \
+      "проверить вручную: docker ps | grep elma365; docker exec -i ${ELMA_CONTAINER:-elma365} kubectl get ns"
     return 1
   fi
   return 0
