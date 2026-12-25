@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.4"
+VERSION="2.6.5"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -99,6 +99,9 @@ KUBE_OK=0
 KUBE_RC=127
 DPS_RC=0
 DPS_NAMES=""
+APPLETS_NS=""
+APP_RELEASE=""
+APP_NS_SRC=""
 APP_NS=""
 DEPS_NS="default"
 DEPS_NS_SRC=""
@@ -558,15 +561,29 @@ detect_elma_host() {
 }
 
 detect_namespaces() {
+  # Имена namespace и релизов у каждого свои, поэтому ищем по метке:
+  # поды приложения ELMA365 помечены tier=elma365.
+  local bylabel=""
+  if [ -n "${KUBECTL:-}" ] && [ "${KUBE_OK:-0}" -eq 1 ]; then
+    bylabel=$(kout "$KUBECTL get pods -A -l tier=elma365 -o jsonpath='{range .items[*]}{.metadata.namespace}{\"\n\"}{end}'" 2>/dev/null \
+      | sed '/^$/d' | sort -u | head -1)
+  fi
   [ "$KUBE_OK" -eq 1 ] || return 0
   local ns=""
-  if [ -n "$HELM" ]; then
-    ns=$(kout "$HELM list -A 2>/dev/null" | awk '$1=="elma365"{print $2; exit}')
+  [ -n "$bylabel" ] && { ns="$bylabel"; APP_NS_SRC="найден по метке tier=elma365"; }
+  # Метка важнее имени релиза: имя релиза задаёт человек, метку — платформа.
+  if [ -z "$ns" ] && [ -n "$HELM" ]; then
+    ns=$(kout "$HELM list -A 2>/dev/null" | awk 'NR>1{print $2; exit}')
+    [ -n "$ns" ] && APP_NS_SRC="найден по helm-релизу в namespace $ns"
   fi
   if [ -z "$ns" ]; then
     ns=$(kout "$KUBECTL get ns -o name" | sed -n 's#^namespace/\(elma365-[a-z0-9]*\)$#\1#p' | head -1)
+    [ -n "$ns" ] && APP_NS_SRC="найден по имени namespace $ns"
   fi
   APP_NS="$ns"
+  if [ -n "$APP_NS" ] && [ -n "${HELM:-}" ]; then
+    APP_RELEASE=$(kout "$HELM list -n $APP_NS 2>/dev/null" | awk 'NR>1{print $1; exit}')
+  fi
 
   # Зависимости. На Standard они в `default`, на Enterprise — в namespace
   # релиза `elma365-dbs` или прямо в namespace приложения. Ошибка здесь
@@ -580,7 +597,16 @@ detect_namespaces() {
     dbs_ns=$(kout "$KUBECTL get ns -o name" | sed -n 's#^namespace/\(elma365-dbs\)$#\1#p' | head -1)
   fi
   local cand
+  # Имена релизов и namespace на каждом стенде свои: сначала ищем по факту —
+  # где реально работают поды зависимостей, и только потом по догадкам.
+  cand=$(kout "$KUBECTL get pods -A -o jsonpath='{range .items[*]}{.metadata.namespace}{\" \"}{.metadata.name}{\"\n\"}{end}'" 2>/dev/null \
+    | awk -v re="$deps_re" '$2 ~ re {print $1; exit}')
+  if [ -n "${cand:-}" ]; then
+    DEPS_NS="$cand"
+    DEPS_NS_SRC="найден по поду зависимостей в namespace $cand"
+  fi
   for cand in "$dbs_ns" "$ns" "default"; do
+    [ -n "${DEPS_NS_SRC:-}" ] && break
     [ -n "${cand:-}" ] || continue
     if kout "$KUBECTL get pods -n $cand -o name" 2>/dev/null | grep -Eq "$deps_re"; then
       DEPS_NS="$cand"
@@ -704,8 +730,12 @@ s_context() {
   if [ -z "${APP_NS:-}" ]; then
     finding WARN context context_app_ns \
       "Не удалось определить namespace приложения ELMA365" \
-      "helm list -A, kubectl get ns" \
+      "метка tier=elma365, helm list -A, kubectl get ns" \
       "проверить: kubectl get pods -A | grep -i elma365"
+  else
+    finding OK context context_app_ns \
+      "Namespace приложения: $APP_NS" \
+      "${APP_NS_SRC:-источник неизвестен}${APP_RELEASE:+; релиз $APP_RELEASE}" ""
   fi
   if [ -z "${DEPS_NS_SRC:-}" ]; then
     finding SKIP context context_deps_ns \
@@ -1582,8 +1612,15 @@ s_applets() {
   section "4.1 Переносимые сервисы (elma365-applets)"
   s_k8s_supported || return 0
 
-  local ans="elma365-applets"
-  if ! kout "$KUBECTL get ns $ans --no-headers" | grep -q .; then
+  local ans
+  ans=$(kout "$KUBECTL get ns -o name" 2>/dev/null | sed -n 's#^namespace/##p' | grep -i 'applets' | head -1)
+  if [ -z "$ans" ]; then
+    # namespace расширений мог быть назван иначе — ищем по метке babysitter
+    ans=$(kout "$KUBECTL get pods -A -l tier=babysitter-manageable -o jsonpath='{range .items[*]}{.metadata.namespace}{\"\n\"}{end}'" 2>/dev/null | head -1)
+  fi
+  [ -z "$ans" ] && ans="elma365-applets"
+  APPLETS_NS="$ans"
+  if ! kout "$KUBECTL get ns $ans --no-headers" 2>/dev/null | grep -q .; then
     finding SKIP k8s-workloads applets "Namespace $ans отсутствует: расширения не развёрнуты" "" ""
     return 0
   fi
@@ -1665,7 +1702,9 @@ s_elma() {
         finding FAIL elma helm "Релиз helm elma365 в состоянии $hst" "helm status -n $APP_NS" "helm history elma365 -n $APP_NS"
       fi
     fi
-    caps elma_helm_dbs 25 "$HELM -n $DEPS_NS status elma365-dbs 2>&1"
+    local dbrel
+    dbrel=$(kout "$HELM list -n $DEPS_NS 2>/dev/null" | awk 'NR==2{print $1}')
+    [ -n "${dbrel:-}" ] && caps elma_helm_dbs 25 "$HELM -n $DEPS_NS status $dbrel 2>&1"
   fi
 
   if [ -z "$APP_NS" ]; then
@@ -2446,11 +2485,12 @@ cross_rules() {
   # Переносимый сервис падает, потому что ему не передали секреты:
   # лог упирается в локальную БД, а карта secretMappings пуста.
   local applet_wait applet_maps applet_logs
-  applet_wait=$(awk -F'\t' '$3 ~ /^pod_wait_elma365-applets\./ {c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
+  local ans_re="${APPLETS_NS:-elma365-applets}"
+  applet_wait=$(awk -F'\t' -v k="pod_wait_${ans_re}." 'index($3, k)==1 {c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
   applet_maps=$(mnum applets.secret_mappings)
   applet_maps=${applet_maps:-0}
   if [ "${applet_wait:-0}" -gt 0 ]; then
-    applet_logs=$(grep -lE 'fail connect to db|dial tcp [^ ]*:(5432|27017|5672|6379).*(connection refused|no such host)' "$RAW_DIR"/podlog_elma365-applets_*.txt 2>/dev/null | awk 'END{print NR+0}')
+    applet_logs=$(grep -lE 'fail connect to db|dial tcp [^ ]*:(5432|27017|5672|6379).*(connection refused|no such host)' "$RAW_DIR"/podlog_${ans_re}_*.txt 2>/dev/null | awk 'END{print NR+0}')
     if [ "${applet_logs:-0}" -gt 0 ] && [ "$applet_maps" -eq 0 ]; then
       finding FAIL correlation applet_missing_secrets \
         "Сервису расширения не переданы секреты: контейнер ищет БД на localhost, а secretMappings в elma365-babysitter-config пуст" \
