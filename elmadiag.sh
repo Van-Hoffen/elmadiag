@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.7.0"
+VERSION="2.7.1"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -909,7 +909,8 @@ s_host() {
   caps host_journal_err 25 "journalctl -k -p err $JOURNAL_ARGS --no-pager 2>/dev/null | tail -60"
   caps host_psi 10 'cat /proc/pressure/memory /proc/pressure/io /proc/pressure/cpu 2>/dev/null'
   local psi_mem
-  psi_mem=$(awk '/^some/{match($0,/avg10=([0-9.]+)/,a); if(a[1]!="")print a[1]}' "$RAW_DIR/host_psi.txt" 2>/dev/null | head -1)
+  # без трёхаргументного match(): он есть только в gawk, на mawk это syntax error
+  psi_mem=$(awk '/^some/{for(i=1;i<=NF;i++) if($i ~ /^avg10=/){split($i,a,"="); print a[2]; exit}}' "$RAW_DIR/host_psi.txt" 2>/dev/null | head -1)
   if [ -n "${psi_mem:-}" ]; then
     metric host.psi_memory_avg10 "$psi_mem" "/proc/pressure/memory"
     awk -v v="$psi_mem" 'BEGIN{exit !(v>=30)}' && finding FAIL host psi_mem "Давление на память: PSI some avg10=${psi_mem}" "/proc/pressure/memory" "free -h; ps aux --sort=-rss | head"
@@ -1033,7 +1034,7 @@ s_host() {
   local swap_kb oom_n evict_n
   swap_kb=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo 2>/dev/null)
   oom_n=$(grep -c . "$RAW_DIR/host_dmesg_oom.txt" 2>/dev/null || true)
-  evict_n=$(awk -F'\t' '$1=="entity" && $4=="pod" && $8 ~ /OOM|Evicted/ {n++} END{print n+0}' "$ENTITIES" 2>/dev/null)
+  evict_n=$(awk -F'\t' '$1=="pod" && $7 ~ /OOM|Evicted/ {n++} END{print n+0}' "$ENTITIES" 2>/dev/null)
   if [ -n "${swap_kb:-}" ]; then
     metric host.swap_kb "$swap_kb" "/proc/meminfo"
     if [ "${swap_kb:-0}" -gt 0 ] && { [ "${oom_n:-0}" -gt 0 ] || [ "${evict_n:-0}" -gt 0 ]; }; then
@@ -1283,7 +1284,9 @@ s_k8s_core() {
   notready=$(printf '%s\n' "$nodes_ready" | grep -c '=False' || true)
   metric k8s.nodes_total "$total" "kubectl get nodes"
   metric k8s.nodes_not_ready "$notready" "kubectl get nodes"
-  if [ "${notready:-0}" -gt 0 ]; then
+  if [ "${total:-0}" -eq 0 ]; then
+    finding SKIP k8s-core nodes "Список узлов не получен — кластер не ответил" "kubectl get nodes" "проверить доступ к кластеру: kubectl get nodes -o wide"
+  elif [ "${notready:-0}" -gt 0 ]; then
     finding FAIL k8s-core nodes "Узлов не в состоянии Ready: $notready из $total" "$(printf '%s' "$nodes_ready" | grep '=False' | tr '\n' ' ')" "kubectl describe node <node>; journalctl -u kubelet"
   else
     finding OK k8s-core nodes "Все узлы Ready ($total)" "" ""
@@ -1521,9 +1524,13 @@ EOF
   kcaps k8s_pv 20 "get pv"
 
   local pvc_pending
-  pvc_pending=$(kout "$KUBECTL get pvc -A --no-headers" | awk '$3!="Bound"' | awk 'END{print NR+0}')
+  local pvc_raw pvc_pending
+  pvc_raw=$(kout "$KUBECTL get pvc -A --no-headers")
+  pvc_pending=$(printf '%s\n' "$pvc_raw" | awk 'NF && $3!="Bound"' | awk 'END{print NR+0}')
   metric k8s.pvc_pending "$pvc_pending" "kubectl get pvc -A"
-  if [ "${pvc_pending:-0}" -gt 0 ]; then
+  if [ -z "$pvc_raw" ]; then
+    finding SKIP k8s-workloads pvc "Список PVC не получен — кластер не ответил" "kubectl get pvc -A" "проверить доступ к кластеру"
+  elif [ "${pvc_pending:-0}" -gt 0 ]; then
     finding FAIL k8s-workloads pvc "PVC не в состоянии Bound: $pvc_pending" "$(kout "$KUBECTL get pvc -A --no-headers" | awk '$3!="Bound"{print $1"/"$2" "$3}' | head -5 | tr '\n' ';')" "kubectl -n <ns> describe pvc <name>"
   else
     finding OK k8s-workloads pvc "Все PVC в состоянии Bound" "" ""
@@ -1860,7 +1867,7 @@ s_elma() {
       finding OK elma migration_job "Job миграции БД: $job_name $job_status $job_age" "" ""
     fi
   else
-    finding SKIP elma migration_job "Job миграции БД не найден" "namespace $DEPS_NS" ""
+    finding INFO elma migration_job "Job миграции БД не найден — миграции не выполнялись" "namespace $DEPS_NS" ""
   fi
 
   # сверка версий образа и чарта
@@ -1907,7 +1914,7 @@ s_elma() {
   fi
 
   # --- лицензия ---
-  finding SKIP elma license_status \
+  finding INFO elma license_status \
     "Срок лицензии не проверяется: в окружении нет данных для этого" \
     "ни в env пода, ни в API нет признака лицензии" \
     "если лицензия истекла — компания замораживается; после смены строки подключения к БД даётся 7 дней на реактивацию"
@@ -2532,7 +2539,7 @@ cross_rules() {
   # правила, которые видны только по совокупности
   local mem_pct oom pod_oom
   mem_pct=$(mnum host.mem_available_pct)
-  oom=$(awk -F'\t' '$1=="k8s-workloads" && $3 ~ /^pod_oom_/ {c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
+  oom=$(awk -F'\t' '$2=="k8s-workloads" && $3 ~ /^pod_oom_/ {c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
   pod_oom=${oom:-0}
 
   if [ -n "${mem_pct:-}" ] && [ "$mem_pct" -lt 15 ] && [ "$pod_oom" -gt 0 ]; then
@@ -2554,7 +2561,7 @@ cross_rules() {
 
   local http_code dep_down
   http_code=$(mnum http.code)
-  dep_down=$(awk -F'\t' '$1=="deps" && $2=="FAIL"{c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
+  dep_down=$(awk -F'\t' '$2=="deps" && $1=="FAIL"{c++} END{print c+0}' "$FINDINGS" 2>/dev/null)
   if [ "${http_code:-0}" -ge 500 ] && [ "${dep_down:-0}" -gt 0 ]; then
     finding WARN correlation http_vs_deps "Ошибка HTTP при неисправных зависимостях — причина, скорее всего, в них, а не в ingress" "http=$http_code, FAIL в deps=$dep_down" "начать с зависимостей"
   fi
