@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.6.5"
+VERSION="2.6.6"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -1631,6 +1631,23 @@ s_applets() {
 
   # Секреты, которые babysitter прокидывает сервисам, задаются картой
   # secretMappings в этом ConfigMap. Пустая карта = сервис не получит env.
+  # Конфигурация secretMappings ищется по абсолютному платформенному имени.
+  # Если её нет — это надо сказать прямо, а не выдавать «конфиг пуст».
+  local cfg_found=1
+  if grep -qiE 'NotFound|not found|Error from server' "$RAW_DIR/applet_babysitter_cfg.txt" 2>/dev/null; then
+    cfg_found=0
+    finding WARN k8s-workloads applet_babysitter_cfg \
+      "Конфигурация secretMappings не найдена" \
+      "искали по абсолютному имени cm/elma365-babysitter-config в namespace $ans" \
+      "посмотреть, какие конфиги есть: kubectl -n $ans get cm"
+  fi
+  if grep -qiE 'Error from server|forbidden' "$RAW_DIR/applet_secrets.txt" 2>/dev/null; then
+    finding SKIP k8s-workloads applet_secrets \
+      "Список секретов недоступен: нет прав" \
+      "kubectl get secrets -n $ans" \
+      "выдать права на чтение secrets в этом namespace"
+  fi
+
   local mappings=0
   if ! grep -qiE 'NotFound|not found|Error from server' "$RAW_DIR/applet_babysitter_cfg.txt" 2>/dev/null; then
     mappings=$(awk '
@@ -1644,8 +1661,12 @@ s_applets() {
   fi
 
   # у переносимого сервиса не должно быть пусто в env и envFrom
+  # Поды берём из API, а не из $ENTITIES: иначе при запуске с --only applets
+  # раздел K8s не собирается, список пуст, и функция врёт «сервисов нет».
   local total=0 with_env=0 p envnames
-  for p in $(awk -F'\t' '$1=="pod" && $2=="elma365-applets" {print $3}' "$ENTITIES" 2>/dev/null | head -20); do
+  local podlist
+  podlist=$(kout "$KUBECTL get pods -n $ans -o jsonpath='{range .items[*]}{.metadata.name}{\"\n\"}{end}'" 2>/dev/null | sed '/^$/d')
+  for p in $(printf '%s\n' "$podlist" | head -20); do
     total=$((total + 1))
     envnames=$(kout "$KUBECTL get pod $p -n $ans -o jsonpath='{.spec.containers[*].env[*].name}{.spec.containers[*].envFrom[*].secretRef.name}{.spec.containers[*].envFrom[*].configMapRef.name}'" | tr -d '\n')
     if [ -n "$envnames" ]; then
@@ -1664,16 +1685,28 @@ s_applets() {
     return 0
   fi
 
-  if [ "$mappings" -eq 0 ] && [ "$((total - with_env))" -gt 0 ]; then
+  if [ "${cfg_found:-1}" -eq 0 ]; then
+    finding FAIL k8s-workloads applet_secret_mappings \
+      "Сервисам расширений не назначено ни одного секрета: конфигурация secretMappings не найдена" \
+      "искали cm/elma365-babysitter-config в namespace $ans; подов: $total, из них без env: $((total - with_env))" \
+      "создать ConfigMap с secretMappings; шаги: elma365.com/ru/help/platform/configmap-secrets.html"
+  elif [ "$mappings" -eq 0 ] && [ "$((total - with_env))" -gt 0 ]; then
     finding FAIL k8s-workloads applet_secret_mappings \
       "Сервисам расширений не назначено ни одного секрета: elma365-babysitter-config пуст" \
       "подов: $total, из них без env: $((total - with_env)), secretMappings: 0" \
       "добавить secretMappings в cm/elma365-babysitter-config (elma365.com/ru/help/platform/configmap-secrets.html)"
   elif [ "$mappings" -eq 0 ]; then
-    finding WARN k8s-workloads applet_secret_mappings \
-      "В elma365-babysitter-config нет ни одного secretMappings" \
-      "подов: $total, secretMappings: 0" \
-      "проверить, не нужны ли сервисам секреты (БД, SMTP, ключи)"
+    if [ "${cfg_found:-1}" -eq 0 ]; then
+      finding WARN k8s-workloads applet_secret_mappings \
+        "Конфигурация secretMappings не найдена: сервисы работают без секретов из неё" \
+        "искали по абсолютному имени cm/elma365-babysitter-config в namespace $ans; подов: $total" \
+        "проверить, какие конфиги есть: kubectl -n $ans get cm"
+    else
+      finding WARN k8s-workloads applet_secret_mappings \
+        "В elma365-babysitter-config нет ни одного secretMappings" \
+        "конфиг найден в namespace $ans, но блок отображений пуст; подов: $total" \
+        "проверить, не нужны ли сервисам секреты (БД, SMTP, ключи)"
+    fi
   else
     finding OK k8s-workloads applet_secret_mappings "Сервисам расширений назначено секретов: $mappings" "" ""
   fi
