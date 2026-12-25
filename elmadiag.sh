@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.9.0"
+VERSION="2.9.1"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -1880,11 +1880,18 @@ s_elma() {
     job_status=$(printf '%s' "$job_line" | awk '{print $3}')
     job_age=$(printf '%s' "$job_line" | awk '{print $5}')
     job_min=$(printf '%s' "$job_age" | sed -n 's/^\([0-9][0-9]*\)m.*/\1/p')
-    if [ "$job_status" = "Running" ] && [ -n "${job_min:-}" ] && [ "$job_min" -gt 30 ]; then
-      finding WARN elma migration_job "Job миграции БД выполняется слишком долго" "$job_name $job_status $job_age" "kubectl -n $DEPS_NS logs $job_name --tail=200"
-    else
-      finding OK elma migration_job "Job миграции БД: $job_name $job_status $job_age" "" ""
-    fi
+    case "$job_status" in
+      Complete|Completed|Succeeded)
+        finding OK elma migration_job "Job миграции БД завершён: $job_name" "$job_status $job_age" "" ;;
+      Running)
+        if [ -n "${job_min:-}" ] && [ "$job_min" -gt 30 ]; then
+          finding WARN elma migration_job "Job миграции БД выполняется слишком долго" "$job_name $job_status $job_age" "kubectl -n $DEPS_NS logs $job_name --tail=200"
+        else
+          finding INFO elma migration_job "Job миграции БД ещё выполняется" "$job_name $job_status $job_age" "kubectl -n $DEPS_NS logs -f $job_name"
+        fi ;;
+      *)
+        finding WARN elma migration_job "Job миграции БД в состоянии $job_status" "$job_name $job_status $job_age" "kubectl -n $DEPS_NS logs $job_name --tail=200; kubectl -n $DEPS_NS describe pod $job_name" ;;
+    esac
   else
     finding INFO elma migration_job "Job миграции БД не найден — миграции не выполнялись" "namespace $DEPS_NS" ""
   fi
@@ -1964,10 +1971,15 @@ s_elma() {
     finding WARN elma log_errors "Много ошибок в журналах приложения: $err_n строк" "$(head -2 "$RAW_DIR/elma_errors.txt" 2>/dev/null | cut -c1-160 | tr '\n' ';')" "kubectl -n $APP_NS logs <pod> --tail=300"
   elif [ "${err_n:-0}" -gt 0 ]; then
     finding INFO elma log_errors "В журналах приложения есть ошибки: $err_n строк" "" ""
-  elif compgen -G "$RAW_DIR/elma_*log*.txt" >/dev/null 2>&1; then
-    finding OK elma log_errors "Ошибок в журналах приложения не найдено" "просмотрено строк: $(awk 'END{print NR+0}' "$RAW_DIR"/*elma*log*.txt 2>/dev/null)" ""
   else
-    finding SKIP elma log_errors "Журналы приложения не собраны: поды не выбраны (метка tier=elma365) или логи не снялись" "kubectl -n $APP_NS logs -l tier=elma365" "проверить: kubectl -n $APP_NS get pods --show-labels | head"
+    # Пустой grep — это ещё не «ошибок нет»: сначала убедимся, что поды выбраны.
+    local app_pods
+    app_pods=$(nlines "$(kout "$KUBECTL -n $APP_NS get pods -l tier=elma365 --no-headers" 2>/dev/null)")
+    if [ "${app_pods:-0}" -eq 0 ]; then
+      finding SKIP elma log_errors "Журналы приложения не собраны: поды не выбраны по метке tier=elma365" "kubectl -n $APP_NS get pods -l tier=elma365" "проверить метки подов: kubectl -n $APP_NS get pods --show-labels | head"
+    else
+      finding OK elma log_errors "Ошибок в журналах приложения не найдено" "просмотрено подов: $app_pods" ""
+    fi
   fi
 }
 
@@ -2199,9 +2211,15 @@ s_deps() {
     if [ "${qstuck:-0}" -gt 0 ]; then
       finding WARN deps rabbitmq_stuck "Очередей с сообщениями, но без консьюмеров: $qstuck" "$(awk 'NF>=5 && $1!="name" && $1!="Listing" && $1!="Timeout:" && $2+0>0 && $5+0==0 {print $1"(msgs="$2")"}' "$RAW_DIR/dep_rq_queues.txt" 2>/dev/null | head -3 | tr '\n' ' ')" "проверить под сервиса-потребителя"
     fi
-    svc_verdict deps deps_rabbitmq rabbitmq_ \
-      "RabbitMQ жив: очередей ${qcount:-0}, максимум сообщений в очереди ${qmax:-0}" \
-      "kubectl -n $DEPS_NS exec $rqp -- rabbitmqctl list_queues name messages consumers"
+    if grep -qiE 'econnrefused|connection refused|Timeout|Error: ' "$RAW_DIR/dep_rq_queues.txt" 2>/dev/null; then
+      finding SKIP deps deps_rabbitmq "Список очередей не получен: брокер не ответил" \
+        "$(grep -iE 'error|refused|timeout' "$RAW_DIR/dep_rq_queues.txt" | head -1 | cut -c1-140)" \
+        "kubectl -n $DEPS_NS exec $rqp -- rabbitmqctl status"
+    else
+      svc_verdict deps deps_rabbitmq rabbitmq_ \
+        "RabbitMQ жив: очередей ${qcount:-0}, максимум сообщений в очереди ${qmax:-0}" \
+        "kubectl -n $DEPS_NS exec $rqp -- rabbitmqctl list_queues name messages consumers"
+    fi
   else
     finding SKIP deps deps_rabbitmq "RabbitMQ не найден: проверять нечего" "namespace $DEPS_NS" ""
   fi
