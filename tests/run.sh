@@ -179,6 +179,41 @@ else
   ok "diff не в гипотезах" "служебная строка отфильтрована"
 fi
 
+# 7. bash-сторона: агрегаты и подсчёт строк
+tmp4=$(mktemp -d "${TMPDIR:-/tmp}/elmadiag-fn.XXXXXX") || exit 2
+trap 'rm -rf "$tmp" "$tmp2" "$tmp3" "$tmp4"' EXIT
+fns="$tmp4/fns.sh"
+{
+  sed -n '/^tsv_clean()/,/^}/p' elmadiag.sh
+  sed -n '/^finding()/,/^}/p' elmadiag.sh
+  sed -n '/^nlines()/,/^}/p' elmadiag.sh
+  sed -n '/^worst_level()/,/^}/p' elmadiag.sh
+  sed -n '/^svc_verdict()/,/^}/p' elmadiag.sh
+} >"$fns"
+if [ -s "$fns" ]; then
+  # shellcheck disable=SC1090
+  . "$fns"
+  FINDINGS="$tmp4/f.tsv"; : >"$FINDINGS"
+
+  [ "$(nlines '')" = "0" ] && ok "nlines: пусто" "0 строк" || bad "nlines" "пусто дало не 0"
+
+  printf 'FAIL\tk8s-core\tnodes\tплохо\t\t\n' >>"$FINDINGS"
+  printf 'OK\tk8s-core\tpki\tхорошо\t\t\n' >>"$FINDINGS"
+  [ "$(worst_level k8s-core)" = "FAIL" ] && ok "worst_level" "худший уровень найден" \
+    || bad "worst_level" "получено $(worst_level k8s-core)"
+
+  printf 'SKIP\tk8s-core\tpvc\tне сняли\t\t\n' >>"$FINDINGS"
+  [ "$(worst_level k8s-core '' SKIP)" = "FAIL" ] && ok "worst_level: игнор SKIP" "SKIP не мешает" \
+    || bad "worst_level" "игнор SKIP не работает"
+
+  : >"$FINDINGS"
+  svc_verdict deps deps_mongo mongo_ "MongoDB жив: 0/0" "" >/dev/null
+  grep -q '^INFO' "$FINDINGS" && ok "svc_verdict без данных" "INFO, а не OK с числами" \
+    || bad "svc_verdict" "выдал $(cut -f1 "$FINDINGS")"
+else
+  bad "bash-функции" "не удалось извлечь функции для теста"
+fi
+
 printf '\n'
 if [ "$fail" -eq 0 ]; then
   echo "Все проверки пройдены."

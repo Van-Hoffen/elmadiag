@@ -23,7 +23,7 @@ umask 077
 LC_ALL=C
 export LC_ALL
 
-VERSION="2.8.0"
+VERSION="2.9.0"
 
 # --- пороги (единый источник для bash и python) ------------------------------
 TH_MEM_AVAIL_CRIT=10          # % доступной памяти
@@ -282,6 +282,10 @@ svc_verdict_section() { # section check ok_message [hint]
   local w nskip
   w=$(worst_level "$section" "" "SKIP")
   nskip=$(awk -F'\t' -v s="$section" '$2==s && $1=="SKIP"{n++} END{print n+0}' "$FINDINGS" 2>/dev/null)
+  if [ -z "${w:-}" ]; then
+    finding INFO "$section" "$check" "В разделе не было проверок — судить не о чем" "" "$hint"
+    return 0
+  fi
   case "${w:-}" in
     FAIL) finding FAIL "$section" "$check" "Есть отказ: см. проверки раздела" "агрегат: есть FAIL" "$hint" ;;
     WARN) finding WARN "$section" "$check" "Есть отклонения: см. проверки раздела" "агрегат: есть WARN" "$hint" ;;
@@ -303,7 +307,8 @@ svc_verdict() { # section check_id prefix ok_message [hint]
     WARN) finding WARN "$section" "$check" "Есть отклонения: см. $grp" "агрегат: есть WARN" "$hint" ;;
     SKIP) finding SKIP "$section" "$check" "Собрано неполно: часть проверок не выполнена ($grp)" "агрегат: есть SKIP" "$hint" ;;
     OK)   finding OK   "$section" "$check" "$okmsg" "" "" ;;
-    *)    finding OK   "$section" "$check" "$okmsg" "" "" ;;
+    # Ни одной проверки не совпало: числа в okmsg были бы выдуманными.
+    *)    finding INFO "$section" "$check" "Проверок по группе не было: $grp" "" "$hint" ;;
   esac
 }
 
@@ -1757,8 +1762,18 @@ s_applets() {
 }
 
 # Дней до истечения сертификата по строке "notAfter=..."; пусто, если разобрать не удалось
-days_until_enddate() {
-  awk -v e="$1" 'BEGIN{sub(/^notAfter=/,"",e); split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",m," "); n=split(e,a," "); if(n<4){exit} for(i=1;i<=12;i++) if(m[i]==a[1]) mo=i; if(!mo){exit} k=split(a[3],t,":"); if(k<2){exit} if(k<3)t[3]=0; ts=mktime(a[4]" "mo" "a[2]" "t[1]" "t[2]" "t[3]); if(ts<=0){exit} printf "%d", (ts-systime())/86400}'
+days_until_enddate() { # "notAfter=Nov 26 21:28:25 2027 GMT" -> число дней
+  local e ts now
+  e="${1:-}"
+  e="${e#notAfter=}"
+  e="${e%%GMT*}"
+  e=$(printf '%s' "$e" | tr -s ' ')
+  [ -n "$e" ] || return 0
+  # date(1), а не awk mktime(): mktime есть только в gawk и mawk>=1.3.4
+  ts=$(date -u -d "$e" +%s 2>/dev/null) || return 0
+  [ -n "${ts:-}" ] && [ "$ts" -gt 0 ] 2>/dev/null || return 0
+  now=$(date -u +%s)
+  printf '%s' $(( (ts - now) / 86400 ))
 }
 
 s_elma() {
@@ -1810,6 +1825,8 @@ s_elma() {
     fi
   elif [ "${dep_total:-0}" -gt 0 ]; then
     finding OK elma deployments "Все деплойменты готовы ($dep_total)" "" ""
+  else
+    finding SKIP elma deployments "Список деплойментов не получен — кластер не ответил" "kubectl -n $APP_NS get deploy" "проверить доступ к кластеру"
   fi
 
   # версия
@@ -1947,6 +1964,10 @@ s_elma() {
     finding WARN elma log_errors "Много ошибок в журналах приложения: $err_n строк" "$(head -2 "$RAW_DIR/elma_errors.txt" 2>/dev/null | cut -c1-160 | tr '\n' ';')" "kubectl -n $APP_NS logs <pod> --tail=300"
   elif [ "${err_n:-0}" -gt 0 ]; then
     finding INFO elma log_errors "В журналах приложения есть ошибки: $err_n строк" "" ""
+  elif compgen -G "$RAW_DIR/elma_*log*.txt" >/dev/null 2>&1; then
+    finding OK elma log_errors "Ошибок в журналах приложения не найдено" "просмотрено строк: $(awk 'END{print NR+0}' "$RAW_DIR"/*elma*log*.txt 2>/dev/null)" ""
+  else
+    finding SKIP elma log_errors "Журналы приложения не собраны: поды не выбраны (метка tier=elma365) или логи не снялись" "kubectl -n $APP_NS logs -l tier=elma365" "проверить: kubectl -n $APP_NS get pods --show-labels | head"
   fi
 }
 
@@ -2212,7 +2233,7 @@ s_deps() {
     caps dep_minio_maintenance 25 \
       "$KUBECTL -n $DEPS_NS exec $mnp -- sh -c 'ls -la --time-style=+%s /data/*/maintenance/ 2>/dev/null | tail -8' 2>&1"
     local mnt_epoch mnt_name mnt_age_h=""
-    mnt_epoch=$(awk '$1 ~ /^-/ && $6 ~ /^[0-9]{9,}$/ {print $6}' "$RAW_DIR/dep_minio_maintenance.txt" 2>/dev/null | sort -rn | head -1)
+    mnt_epoch=$(awk '$1 ~ /^-/ && $6 ~ /^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*$/ {print $6}' "$RAW_DIR/dep_minio_maintenance.txt" 2>/dev/null | sort -rn | head -1)
     mnt_name=$(awk -v e="${mnt_epoch:-}" '$1 ~ /^-/ && $6==e {print $7}' "$RAW_DIR/dep_minio_maintenance.txt" 2>/dev/null | head -1)
     if [ -n "${mnt_epoch:-}" ]; then
       mnt_age_h=$(( ( $(date +%s) - mnt_epoch ) / 3600 ))
@@ -2315,7 +2336,7 @@ s_backup_update() {
     # Бэкап ELMA — каталог `_<версия>_<дата>-<время>`, поэтому ищем и файлы, и каталоги.
     caps "$id" 20 "find $d -maxdepth 1 \\( -type f -o -type d \\) ! -path $d -printf '%T@ %f\n' 2>/dev/null | sort -rn | head -5"
     local top top_name
-    top=$(awk 'NR==1{print $1}' "$RAW_DIR/$id.txt" 2>/dev/null | grep -E '^[0-9]{9,}' || true)
+    top=$(awk 'NR==1{print $1}' "$RAW_DIR/$id.txt" 2>/dev/null | grep -E '^[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]*' || true)
     top_name=$(awk 'NR==1{$1=""; sub(/^ /,""); print}' "$RAW_DIR/$id.txt" 2>/dev/null)
     if [ -n "${top:-}" ]; then
       if [ -z "$newest" ] || [ "${top%.*}" -gt "${newest%.*}" ]; then
@@ -2421,7 +2442,7 @@ s_http() {
       esac
       tls_days=""
       if [ -n "${tls_end:-}" ]; then
-        tls_days=$(awk -v e="$tls_end" 'BEGIN{split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec",m," "); n=split(e,a," "); if(n<4){exit} for(i=1;i<=12;i++) if(m[i]==a[1]) mo=i; if(!mo){exit} k=split(a[3],t,":"); if(k<2){exit} if(k<3)t[3]=0; ts=mktime(a[4]" "mo" "a[2]" "t[1]" "t[2]" "t[3]); if(ts<=0){exit} printf "%d", (ts-systime())/86400}')
+        tls_days=$(days_until_enddate "$tls_end")
       fi
       if [ -n "${tls_days:-}" ]; then
         metric http.tls_days_left "$tls_days" "openssl s_client"
